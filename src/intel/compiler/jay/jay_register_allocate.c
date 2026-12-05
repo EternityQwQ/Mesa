@@ -159,7 +159,7 @@ r_file(jay_reg r)
 static jay_def
 def_from_reg(jay_reg r)
 {
-   return jay_bare_reg(r_file(r), r_reg(r));
+   return jay_bare_reg(r_file(r), 32, r_reg(r));
 }
 
 struct jay_roundrobin {
@@ -250,9 +250,9 @@ print_copies(struct jay_parallel_copy *copies, unsigned nr)
    printf("[[\n");
 
    for (unsigned i = 0; i < nr; i++) {
-      printf("  %s%u = %s%u\n", jay_file_prefix(r_file(copies[i].dst)),
-             r_reg(copies[i].dst), jay_file_prefix(r_file(copies[i].src)),
-             r_reg(copies[i].src));
+      fprintf(stderr, "  %s%u = %s%u\n",
+              jay_file_prefix(r_file(copies[i].dst)), r_reg(copies[i].dst),
+              jay_file_prefix(r_file(copies[i].src)), r_reg(copies[i].src));
    }
 
    printf("]]\n");
@@ -292,7 +292,7 @@ mov(jay_builder *b, jay_def dst, jay_def src, struct jay_temp_regs temps)
       jay_MOV(b, def_from_reg(temps.gpr), src);
       jay_MOV(b, dst, def_from_reg(temps.gpr));
    } else if (split_copy) {
-      jay_def t = jay_bare_reg(GPR, 0);
+      jay_def t = jay_bare_reg(GPR, 32, 0);
 
       /* This is terrible, but it's really uncommon. Use 4<-->8 swaps which
        * don't require further splitting to reduce the pain slightly.
@@ -309,9 +309,7 @@ mov(jay_builder *b, jay_def dst, jay_def src, struct jay_temp_regs temps)
       }
    } else {
       jay_MOV(b, dst, src)->type =
-         dst.file == FLAG  ? jay_flag_type(b->func) :
-         dst.file == ACCUM ? JAY_TYPE_F32 :
-                             JAY_TYPE_U32;
+         dst.file == FLAG ? jay_flag_type(b->func) : JAY_TYPE_U32;
    }
 }
 
@@ -326,7 +324,7 @@ swap(jay_builder *b, jay_def dst, jay_def src, struct jay_temp_regs temps)
       jay_MOV(b, src, def_from_reg(temps.gpr));
       jay_MOV(b, dst, def_from_reg(temps.gpr2));
    } else if (dst.file == GPR && must_split_copy(b->shader, dst, src)) {
-      jay_def t = jay_bare_reg(GPR, 0);
+      jay_def t = jay_bare_reg(GPR, 32, 0);
       jay_SWAP(b, dst, t);
       jay_SWAP(b, src, t);
       jay_SWAP(b, dst, t);
@@ -337,7 +335,7 @@ swap(jay_builder *b, jay_def dst, jay_def src, struct jay_temp_regs temps)
       jay_MOV(b, src, t)->type = jay_flag_type(b->func);
    } else if (dst.file == FLAG) {
       /* We can swap flag<-->UGPR but not directly flag<-->flag, split */
-      jay_def u = jay_bare_reg(UGPR, 0);
+      jay_def u = jay_bare_reg(UGPR, 32, 0);
       jay_SWAP(b, dst, u)->type = jay_flag_type(b->func);
       jay_SWAP(b, src, u)->type = jay_flag_type(b->func);
       jay_SWAP(b, dst, u)->type = jay_flag_type(b->func);
@@ -705,7 +703,7 @@ pick_regs_from_block(jay_ra_state *ra,
           * actually be usable, the whole vector will need to be copied.
           */
          if (i < affinity.offset ||
-             !util_is_aligned(i - affinity.offset, 4) ||
+             !util_is_aligned(i - affinity.offset, MAX2(affinity.align, 1)) ||
              (i - affinity.offset) + affinity.nr > block.len_gpr) {
             cost += affinity.nr;
          }
@@ -884,6 +882,13 @@ pick_regs(jay_ra_state *ra,
       }
    }
 
+   if (best_cost == UINT32_MAX) {
+      fprintf(stderr, "(RA) [G:%u\tU:%u\tF:%u] ", register_demand(ra, GPR),
+              register_demand(ra, UGPR), register_demand(ra, FLAG));
+      fprintf(stderr, "FAILED pick_regs(file=%s)\n", jay_file_prefix(file));
+      jay_print_inst(stderr, ra->b.func, I);
+      jay_print_partition(stderr, ra->b.shader);
+   }
    assert(best_cost != UINT32_MAX && "we always find something");
    assert(best_reg + size <= ra->num_regs[file]);
    return best_reg;
@@ -911,16 +916,21 @@ assign_regs_for_inst(jay_ra_state *ra, jay_inst *I)
     * values rely on this invariant for correctness.
     */
    jay_foreach_ra_src(I, s) {
-      /* Filter out duplicate scalar sources - they should only be assigned
-       * once. Duplicated vector sources are lowered away as a precondition.
-       */
+      /* Filter out duplicate sources - they should only be assigned once. */
       bool duplicate = false;
-      if (jay_num_values(I->src[s]) == 1) {
-         uint32_t index = jay_index(I->src[s]);
 
-         for (unsigned i = 0; i < nr_vars; ++i) {
-            jay_def var = *(vars[i]);
-            duplicate |= (jay_num_values(var) == 1 && jay_index(var) == index);
+      for (unsigned i = 0; i < nr_vars; ++i) {
+         duplicate |= jay_defs_equivalent(*vars[i], I->src[s]);
+      }
+
+      /* Likewise filter out scalars that are fully containted in another
+       * vector, which can happen when accessing both the bottom 16-bits and the
+       * full 32-bit value in the same instruction.
+       */
+      if (jay_num_values(I->src[s]) == 1) {
+         jay_foreach_src_index(I, s2, _, idx) {
+            duplicate |=
+               jay_index(I->src[s]) == idx && jay_num_values(I->src[s2]) > 1;
          }
       }
 
@@ -1078,7 +1088,7 @@ assign_regs_for_inst(jay_ra_state *ra, jay_inst *I)
       }
    }
 
-   /* Set .reg late so duplicated scalar sources are handled properly */
+   /* Set .reg late so duplicated sources are handled properly */
    jay_foreach_ra_src(I, s) {
       if (I->src[s]._payload != JAY_SENTINEL) {
          jay_set_reg(&I->src[s],
@@ -1170,17 +1180,20 @@ local_ra(jay_ra_state *ra, jay_block *block)
          assign_regs_for_inst(ra, I);
       }
 
-      /* Release registers for destinations that are immediately killed */
+      /* Release registers for destinations that are immediately killed. Note we
+       * ban dead phis, because that would lead to invalid parallel copies
+       * elsewhere. This is the simple solution.
+       */
       jay_foreach_dst_index(I, _, index) {
          if (BITSET_TEST(ra->b.func->dead_defs, index)) {
+            assert(I->op != JAY_OPCODE_PHI_DST);
             release_reg(ra, current_reg(ra, index));
          }
       }
 
       if (jay_debug & JAY_DBG_PRINTDEMAND) {
-         fprintf(stderr, "(RA) [G:%u\tU:%u\tF:%u\tA:%u] ",
-                 register_demand(ra, GPR), register_demand(ra, UGPR),
-                 register_demand(ra, FLAG), register_demand(ra, ACCUM));
+         fprintf(stderr, "(RA) [G:%u\tU:%u\tF:%u] ", register_demand(ra, GPR),
+                 register_demand(ra, UGPR), register_demand(ra, FLAG));
          jay_print_inst(stderr, ra->b.func, I);
       }
    }
@@ -1388,66 +1401,109 @@ jay_register_allocate_function(jay_function *f)
 
    /* We track the order of instructions in the program to inform coalescing */
    uint32_t *order = linear_alloc_array(lin_ctx, uint32_t, f->ssa_alloc);
+   jay_inst **def = linear_alloc_array(lin_ctx, jay_inst *, f->ssa_alloc);
    uint32_t order_counter = 0;
 
    jay_foreach_inst_in_func(f, block, I) {
       jay_foreach_dst_index(I, _, index) {
          order[index] = order_counter++;
+         def[index] = I;
          ra.affinities[index].stride = JAY_NUM_STRIDES;
       }
 
-      jay_foreach_src_index(I, s, c, index) {
-         /* We check repr==0 to try to coalesce with the first vector use, as
-          * the closest to the definition. This heuristic reduces shuffling.
-          */
-         if (jay_num_values(I->src[s]) > 1 && !ra.affinities[index].repr) {
-            uint32_t repr = UINT_MAX, repr_c = 0, best_order = UINT_MAX;
+      bool is_sendg = I->op == JAY_OPCODE_SEND && !jay_is_null(I->src[2]);
 
-            /* Pick the earliest representative to maximize freedom */
-            jay_foreach_index(I->src[s], j, index) {
-               if (order[index] < best_order) {
-                  repr = index;
-                  repr_c = j;
-                  best_order = order[index];
+      for (unsigned s_start = 0, s_end = 1; s_start < I->num_srcs;
+           s_start = s_end++) {
+
+         /* Skip sources that are not SSA */
+         if (!jay_is_ssa(I->src[s_start]) || jay_is_null(I->src[s_start])) {
+            continue;
+         }
+
+         /* For SEND instructions with a gather list, assign affinities that
+          * coalesce the list of sources back into two contiguous blocks. This
+          * can help us to convert it back to a split SEND in post-RA lowering.
+          */
+         if (is_sendg) {
+            if (s_start == 3) {
+               s_end = MAX2(s_end, jay_send_split(I));
+            } else if (s_start == jay_send_split(I)) {
+               s_end = MAX2(s_end, jay_num_isa_srcs(I));
+            }
+         }
+
+         uint32_t repr = UINT_MAX, repr_c = 0, nr = 0, best_order = UINT_MAX;
+
+         if (s_end - s_start > 1 || jay_num_values(I->src[s_start]) > 1) {
+            /* Pick the earliest representative to maximize freedom. However,
+             * exclude preloads that are too early in the register file and
+             * cannot possibly fit the vector.
+             */
+            for (unsigned s = s_start; s < s_end; ++s) {
+               jay_foreach_index(I->src[s], j, index) {
+                  if (order[index] < best_order &&
+                      !(def[index]->op == JAY_OPCODE_PRELOAD &&
+                        jay_preload_reg(def[index]) < nr + j)) {
+                     repr = index;
+                     repr_c = nr + j;
+                     best_order = order[index];
+                  }
                }
+
+               nr += jay_num_values(I->src[s]);
+            }
+         }
+
+         for (unsigned s = s_start, c = 0; s < s_end; ++s) {
+            jay_foreach_index(I->src[s], j, index) {
+               /* We check repr==0 to try to coalesce with the first vector
+                * use, as the closest to the definition. This heuristic reduces
+                * shuffling.
+                */
+               if (repr != UINT_MAX && !ra.affinities[index].repr) {
+                  uint32_t base_c = repr != index ? repr_c : 0;
+                  ra.affinities[index].repr = repr;
+                  ra.affinities[index].offset = c + j - base_c;
+                  ra.affinities[index].nr = MIN2(nr, 255);
+               }
+
+               if (I->op == JAY_OPCODE_SEND) {
+                  ra.affinities[index].split = I->simd_split;
+               }
+
+               if (jay_is_early_eot_send(shader, I) &&
+                   I->src[s].file != FLAG) {
+                  ra.affinities[index].eot = true;
+               }
+
+               unsigned al = jay_src_alignment(shader, I, s);
+               al = MAX2(al, util_next_power_of_two(jay_num_values(I->src[s])));
+
+               if (al >= ra.affinities[index].align) {
+                  ra.affinities[index].align = al;
+                  ra.affinities[index].align_offs = j;
+               }
+
+               enum jay_stride old_stride = ra.affinities[index].stride;
+               enum jay_stride new_stride =
+                  I->src[s].file == GPR ? jay_src_stride_minmax(I, s, false)
+                                       : JAY_NUM_STRIDES;
+
+               if (old_stride == JAY_NUM_STRIDES || old_stride == new_stride) {
+                  ra.affinities[index].stride = new_stride;
+                  ra.affinities[index].src_weight =
+                     MAX2(ra.affinities[index].src_weight, block->weight);
+               } else {
+                  ra.affinities[index].mixed_stride = true;
+               }
+
+               ra.phi_web[phi_web_find(ra.phi_web, index)].affinity =
+                  ra.affinities[index];
             }
 
-            ra.affinities[index].repr = repr;
-            ra.affinities[index].offset = repr == index ? c : c - repr_c;
-            ra.affinities[index].nr = MIN2(jay_num_values(I->src[s]), 255);
+            c += jay_num_values(I->src[s]);
          }
-
-         if (I->op == JAY_OPCODE_SEND) {
-            ra.affinities[index].split = I->simd_split;
-         }
-
-         if (jay_is_early_eot_send(shader, I) && I->src[s].file != FLAG) {
-            ra.affinities[index].eot = true;
-         }
-
-         unsigned al = jay_src_alignment(shader, I, s);
-         al = MAX2(al, util_next_power_of_two(jay_num_values(I->src[s])));
-
-         if (al >= ra.affinities[index].align) {
-            ra.affinities[index].align = al;
-            ra.affinities[index].align_offs = c;
-         }
-
-         enum jay_stride old_stride = ra.affinities[index].stride;
-         enum jay_stride new_stride =
-            I->src[s].file == GPR ? jay_src_stride_minmax(I, s, false)
-                                  : JAY_NUM_STRIDES;
-
-         if (old_stride == JAY_NUM_STRIDES || old_stride == new_stride) {
-            ra.affinities[index].stride = new_stride;
-            ra.affinities[index].src_weight =
-               MAX2(ra.affinities[index].src_weight, block->weight);
-         } else {
-            ra.affinities[index].mixed_stride = true;
-         }
-
-         ra.phi_web[phi_web_find(ra.phi_web, index)].affinity =
-            ra.affinities[index];
       }
    }
 
@@ -1461,13 +1517,14 @@ jay_register_allocate_function(jay_function *f)
    jay_validate_ra(f);
 
    insert_parallel_copies_for_phis(f);
+   f->shader->post_ra = true;
 
    if (f->demand[MEM]) {
       jay_lower_spill(f);
    }
 
    jay_foreach_inst_in_func(f, block, I) {
-      if (I->dst.file == GPR || I->dst.file == UGPR || I->dst.file == ACCUM) {
+      if (I->dst.file == GPR || I->dst.file == UGPR) {
          I->dst.reg *= 2;
       } else if (I->dst.file == FLAG) {
          I->dst.reg *= jay_phys_flag_per_virt(shader);
@@ -1476,9 +1533,7 @@ jay_register_allocate_function(jay_function *f)
       I->cond_flag.reg *= jay_phys_flag_per_virt(shader);
 
       jay_foreach_src(I, s) {
-         if (I->src[s].file == GPR ||
-             I->src[s].file == UGPR ||
-             I->src[s].file == ACCUM) {
+         if (I->src[s].file == GPR || I->src[s].file == UGPR) {
             I->src[s].reg *= 2;
          } else if (I->src[s].file == FLAG) {
             I->src[s].reg *= jay_phys_flag_per_virt(shader);
@@ -1495,8 +1550,6 @@ jay_register_allocate(jay_shader *s)
    jay_foreach_function(s, f) {
       jay_register_allocate_function(f);
    }
-
-   s->post_ra = true;
 
    jay_foreach_ra_file(file) {
       unsigned factor = file == FLAG ? jay_phys_flag_per_virt(s) : 2;

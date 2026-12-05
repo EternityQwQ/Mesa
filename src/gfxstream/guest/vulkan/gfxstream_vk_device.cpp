@@ -11,7 +11,6 @@
 #include "GfxStreamRenderControl.h"
 #include "GfxStreamVulkanConnection.h"
 #include "ResourceTracker.h"
-#include "Resources.h"
 #include "VkEncoder.h"
 #include "gfxstream_vk_entrypoints.h"
 #include "gfxstream_vk_private.h"
@@ -172,6 +171,9 @@ static std::vector<const char*> filteredDeviceExtensionNames(
             } else {
                 retList.push_back(extName);
             }
+        } else if (!strncmp(extName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
+                            VK_MAX_EXTENSION_NAME_SIZE)) {
+            // Handled on the guest via VirtGpuDevice::getDrmInfo()
         } else if (!isGuestEmulatedDeviceExtension(extName)) {
             retList.push_back(extName);
         }
@@ -213,6 +215,25 @@ static void get_device_extensions(VkPhysicalDevice physDevInternal,
     }
 }
 
+static void get_yuv_format_properties(
+    VkPhysicalDevice physDevInternal,
+    std::vector<std::pair<VkFormat, VkFormatProperties>>& yuvFormatProps) {
+    static constexpr VkFormat kYuvFormats[] = {
+        VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+        VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM,
+        VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+        VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16,
+    };
+    auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
+    yuvFormatProps.reserve(ARRAY_SIZE(kYuvFormats));
+    for (VkFormat format : kYuvFormats) {
+        VkFormatProperties props = {};
+        vkEnc->vkGetPhysicalDeviceFormatProperties(physDevInternal, format, &props,
+                                                   true /* do lock */);
+        yuvFormatProps.emplace_back(format, props);
+    }
+}
+
 static VkResult gfxstream_vk_physical_device_init(
     struct gfxstream_vk_physical_device* physical_device, struct gfxstream_vk_instance* instance) {
     struct vk_physical_device_dispatch_table dispatch_table;
@@ -231,8 +252,19 @@ static VkResult gfxstream_vk_physical_device_init(
         return result;
     }
 
-    get_device_extensions(gfxstream_vk_physical_device_to_handle(physical_device),
-                          &physical_device->base.supported_extensions);
+    VkPhysicalDevice physDevHandle = gfxstream_vk_physical_device_to_handle(physical_device);
+    get_device_extensions(physDevHandle, &physical_device->base.supported_extensions);
+
+    bool supportsYcbcr = physical_device->base.supported_extensions.KHR_sampler_ycbcr_conversion;
+    if (!supportsYcbcr && instance->api_version >= VK_API_VERSION_1_1) {
+        VkPhysicalDeviceProperties props = {};
+        auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
+        vkEnc->vkGetPhysicalDeviceProperties(physDevHandle, &props, true /* do lock */);
+        supportsYcbcr = props.apiVersion >= VK_API_VERSION_1_1;
+    }
+    if (supportsYcbcr) {
+        get_yuv_format_properties(physDevHandle, physical_device->yuv_format_properties);
+    }
 
     // VK_EXT_image_drm_format_modifier support is either emulated, or passthrough using
     // host functionality
@@ -241,6 +273,13 @@ static VkResult gfxstream_vk_physical_device_init(
         physical_device->base.supported_extensions.EXT_image_drm_format_modifier = true;
     } else {
         physical_device->doImageDrmFormatModifierEmulation = false;
+    }
+
+    // VK_EXT_physical_device_drm is provided on the guest when local DRM node info is available
+    VirtGpuDevice* virtGpu = VirtGpuDevice::getInstance();
+    VirtGpuDrmInfo drmInfo = {};
+    if (virtGpu && virtGpu->getDrmInfo(&drmInfo)) {
+        physical_device->base.supported_extensions.EXT_physical_device_drm = true;
     }
 
     // Note: Must use dummy_sync for correct sync object path in WSI operations
@@ -256,13 +295,15 @@ static VkResult gfxstream_vk_physical_device_init(
 static void gfxstream_vk_destroy_physical_device(struct vk_physical_device* physical_device) {
     auto* gfxstream_physical_device = (struct gfxstream_vk_physical_device*)physical_device;
     VkPhysicalDevice handle = gfxstream_vk_physical_device_to_handle(gfxstream_physical_device);
+    VkInstance instance =
+        gfxstream_physical_device->instance
+            ? gfxstream_vk_instance_to_handle(gfxstream_physical_device->instance)
+            : VK_NULL_HANDLE;
     gfxstream_vk_wsi_finish(gfxstream_physical_device);
-    gfxstream::vk::ResourceTracker::get()->unregister_VkPhysicalDevice(handle);
-    delete_gfxstream_vk_physical_device(handle);
+    delete_gfxstream_vk_physical_device(instance, handle, nullptr);
 }
 
 static VkResult gfxstream_vk_enumerate_devices(struct vk_instance* vk_instance) {
-    VkResult result = VK_SUCCESS;
     gfxstream_vk_instance* gfxstream_instance = (gfxstream_vk_instance*)vk_instance;
     VkInstance instance = gfxstream_vk_instance_to_handle(gfxstream_instance);
 
@@ -272,26 +313,46 @@ static VkResult gfxstream_vk_enumerate_devices(struct vk_instance* vk_instance) 
 
     uint32_t deviceCount = 0;
     auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
-    auto resources = gfxstream::vk::ResourceTracker::get();
-    result =
-        resources->on_vkEnumeratePhysicalDevices(vkEnc, VK_SUCCESS, instance, &deviceCount, NULL);
-    if (result != VK_SUCCESS) return result;
-    std::vector<VkPhysicalDevice> physicalDevices(deviceCount);
-    result = resources->on_vkEnumeratePhysicalDevices(vkEnc, VK_SUCCESS, instance, &deviceCount,
-                                                      physicalDevices.data());
+    VkResult result =
+        vkEnc->vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr, true /* do lock */);
+    if (result != VK_SUCCESS) {
+        mesa_loge("%s: failed: could not count host physical devices. Error %d\n", __func__,
+                  result);
+        return result;
+    }
 
-    if (result == VK_SUCCESS) {
-        for (uint32_t i = 0; i < deviceCount; i++) {
-            VK_FROM_HANDLE(gfxstream_vk_physical_device, gfxstream_physicalDevice,
-                           physicalDevices[i]);
-            result =
-                gfxstream_vk_physical_device_init(gfxstream_physicalDevice, gfxstream_instance);
-            if (result == VK_SUCCESS) {
-                list_addtail(&gfxstream_physicalDevice->base.link,
-                             &gfxstream_instance->base.physical_devices.list);
-            } else {
-                break;
-            }
+    if (deviceCount == 0) {
+        return VK_SUCCESS;
+    }
+
+    std::vector<VkPhysicalDevice> physicalDevices(deviceCount);
+    result = vkEnc->vkEnumeratePhysicalDevices(instance, &deviceCount, physicalDevices.data(),
+                                               true /* do lock */);
+    if (result != VK_SUCCESS) {
+        mesa_loge("%s: failed: could not retrieve host physical devices. Error %d\n", __func__,
+                  result);
+    }
+
+    uint32_t initializedCount = 0;
+    for (uint32_t i = 0; result == VK_SUCCESS && i < deviceCount; i++) {
+        VK_FROM_HANDLE(gfxstream_vk_physical_device, gfxstream_physicalDevice, physicalDevices[i]);
+        result = gfxstream_vk_physical_device_init(gfxstream_physicalDevice, gfxstream_instance);
+        if (result != VK_SUCCESS) {
+            break;
+        }
+        list_addtail(&gfxstream_physicalDevice->base.link,
+                     &gfxstream_instance->base.physical_devices.list);
+        initializedCount++;
+    }
+
+    if (result != VK_SUCCESS) {
+        list_for_each_entry_safe(struct vk_physical_device, pdevice,
+                                 &gfxstream_instance->base.physical_devices.list, link) {
+            list_del(&pdevice->link);
+            gfxstream_vk_destroy_physical_device(pdevice);
+        }
+        for (size_t i = initializedCount; i < physicalDevices.size(); i++) {
+            delete_gfxstream_vk_physical_device(instance, physicalDevices[i], nullptr);
         }
     }
 
@@ -379,12 +440,12 @@ VkResult gfxstream_vk_CreateInstance(const VkInstanceCreateInfo* pCreateInfo,
         }
 
         auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
-        result = vkEnc->vkCreateInstance(&localCreateInfo, nullptr, pInstance, true /* do lock */);
+        result = vkEnc->vkCreateInstance(&localCreateInfo, pAllocator, pInstance, true /* do lock */);
         if (result != VK_SUCCESS) {
             return vk_error(NULL, result);
         }
     } else {
-        *pInstance = create_gfxstream_vk_instance(0);
+        *pInstance = create_gfxstream_vk_instance(pAllocator, 0);
         if (!*pInstance) {
             return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
         }
@@ -405,18 +466,16 @@ VkResult gfxstream_vk_CreateInstance(const VkInstanceCreateInfo* pCreateInfo,
     result =
         vk_instance_init(&instance->base, extensions, &dispatch_table, pCreateInfo, pAllocator);
     if (result != VK_SUCCESS) {
-        list_inithead(&instance->base.physical_devices.list);
-        list_inithead(&instance->base.debug_utils.callbacks);
-        list_inithead(&instance->base.debug_utils.instance_callbacks);
         if (!instance->init_failed) {
             auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
             vkEnc->vkDestroyInstance(*pInstance, pAllocator, true /* do lock */);
         } else {
-            delete_gfxstream_vk_instance(*pInstance);
+            delete_gfxstream_vk_instance(*pInstance, pAllocator);
         }
         *pInstance = VK_NULL_HANDLE;
         return vk_error(NULL, result);
     }
+    instance->runtime_initialized = true;
 
     // Note: Do not support try_create_for_drm. virtio_gpu DRM device opened in
     // init_renderer above, which can still enumerate multiple physical devices on the host.
@@ -437,7 +496,7 @@ void gfxstream_vk_DestroyInstance(VkInstance _instance, const VkAllocationCallba
         auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
         vkEnc->vkDestroyInstance(_instance, pAllocator, true /* do lock */);
     } else {
-        delete_gfxstream_vk_instance(_instance);
+        delete_gfxstream_vk_instance(_instance, pAllocator);
     }
 
     // To make End2EndTests happy, since now the host connection is statically linked to
@@ -484,8 +543,11 @@ VkResult gfxstream_vk_EnumerateDeviceExtensionProperties(VkPhysicalDevice physic
 
 static void gfxstream_vk_queue_fini(struct gfxstream_vk_queue* gfxstream_queue) {
     VkQueue queue = gfxstream_vk_queue_to_handle(gfxstream_queue);
+    VkDevice device = gfxstream_queue->device
+                          ? gfxstream_vk_device_to_handle(gfxstream_queue->device)
+                          : VK_NULL_HANDLE;
     gfxstream::vk::ResourceTracker::get()->unregister_VkQueue(queue);
-    delete_gfxstream_vk_queue(queue);
+    delete_gfxstream_vk_queue(device, queue, nullptr);
 }
 
 static VkResult gfxstream_vk_queue_init(struct gfxstream_vk_device* dev,
@@ -504,16 +566,14 @@ static VkResult gfxstream_vk_queue_init(struct gfxstream_vk_device* dev,
     vkEnc->vkGetDeviceQueue2(gfxstream_vk_device_to_handle(dev), &device_queue_info, &queue,
                              true /* do lock */);
     if (queue == VK_NULL_HANDLE) {
-        return VK_ERROR_INITIALIZATION_FAILED;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
 
     VK_FROM_HANDLE(gfxstream_vk_queue, gfxstream_queue, queue);
     VkResult result = vk_queue_init(&gfxstream_queue->base, &dev->base, queue_info, queue_index);
     if (result != VK_SUCCESS) {
         gfxstream::vk::ResourceTracker::get()->unregister_VkQueue(queue);
-        list_del(&gfxstream_queue->base.link);
-        vk_object_base_finish(&gfxstream_queue->base.base);
-        free(gfxstream_queue);
+        delete_gfxstream_vk_queue(gfxstream_vk_device_to_handle(dev), queue, nullptr);
         return result;
     }
 
@@ -715,11 +775,11 @@ VkResult gfxstream_vk_CreateDevice(VkPhysicalDevice physicalDevice,
     result = vk_device_init(&gfxstream_device->base, &gfxstream_physicalDevice->base,
                             &dispatch_table, pCreateInfo, pMesaAllocator);
     if (result != VK_SUCCESS) {
-        list_inithead(&gfxstream_device->base.queues);
         vkEnc->vkDestroyDevice(*pDevice, pAllocator, true /* do lock */);
         *pDevice = VK_NULL_HANDLE;
         return result;
     }
+    gfxstream_device->runtime_initialized = true;
 
     gfxstream_device->physical_device = gfxstream_physicalDevice;
     gfxstream_device->base.command_dispatch_table = &gfxstream_device->cmd_dispatch;
@@ -841,34 +901,26 @@ static bool vk_descriptor_type_has_descriptor_buffer(VkDescriptorType type) {
     }
 }
 
-static std::vector<VkWriteDescriptorSet> transformDescriptorSetList(
-    const VkWriteDescriptorSet* pDescriptorSets, uint32_t descriptorSetCount,
-    std::vector<std::vector<VkDescriptorBufferInfo>>& bufferInfos) {
-    std::vector<VkWriteDescriptorSet> outDescriptorSets(descriptorSetCount);
-    bufferInfos.resize(descriptorSetCount);
+static bool needsBufferInfoSanitize(const VkWriteDescriptorSet* pDescriptorSets,
+                                    uint32_t descriptorSetCount) {
+    if (!pDescriptorSets) return false;
     for (uint32_t i = 0; i < descriptorSetCount; ++i) {
-        const auto& srcDescriptorSet = pDescriptorSets[i];
-        const uint32_t descriptorCount = srcDescriptorSet.descriptorCount;
-
-        VkWriteDescriptorSet& outDescriptorSet = outDescriptorSets[i];
-        outDescriptorSet = srcDescriptorSet;
-
-        std::vector<VkDescriptorBufferInfo>& bufferInfo = bufferInfos[i];
-        bufferInfo.resize(descriptorCount);
-        for (uint32_t j = 0; j < descriptorCount; ++j) {
-            const auto* srcBufferInfo = srcDescriptorSet.pBufferInfo;
-            if (srcBufferInfo) {
-                bufferInfo[j] = srcBufferInfo[j];
-                bufferInfo[j].buffer = VK_NULL_HANDLE;
-                if (vk_descriptor_type_has_descriptor_buffer(srcDescriptorSet.descriptorType) &&
-                    srcBufferInfo[j].buffer) {
-                    bufferInfo[j].buffer = srcBufferInfo[j].buffer;
-                }
-            } else {
-                memset(&bufferInfo[j], 0, sizeof(VkDescriptorBufferInfo));
-            }
+        if (pDescriptorSets[i].pBufferInfo &&
+            !vk_descriptor_type_has_descriptor_buffer(pDescriptorSets[i].descriptorType)) {
+            return true;
         }
-        outDescriptorSet.pBufferInfo = bufferInfos[i].data();
+    }
+    return false;
+}
+
+static std::vector<VkWriteDescriptorSet> transformDescriptorSetList(
+    const VkWriteDescriptorSet* pDescriptorSets, uint32_t descriptorSetCount) {
+    std::vector<VkWriteDescriptorSet> outDescriptorSets(descriptorSetCount);
+    for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+        outDescriptorSets[i] = pDescriptorSets[i];
+        if (!vk_descriptor_type_has_descriptor_buffer(outDescriptorSets[i].descriptorType)) {
+            outDescriptorSets[i].pBufferInfo = nullptr;
+        }
     }
     return outDescriptorSets;
 }
@@ -878,51 +930,16 @@ void gfxstream_vk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWrite
                                        uint32_t descriptorCopyCount,
                                        const VkCopyDescriptorSet* pDescriptorCopies) {
     MESA_TRACE_SCOPE("vkUpdateDescriptorSets");
-    {
-        auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
-        std::vector<std::vector<VkDescriptorBufferInfo>> descriptorBufferInfoStorage;
-        std::vector<VkWriteDescriptorSet> internal_pDescriptorWrites = transformDescriptorSetList(
-            pDescriptorWrites, descriptorWriteCount, descriptorBufferInfoStorage);
-        auto resources = gfxstream::vk::ResourceTracker::get();
+    auto vkEnc = gfxstream::vk::ResourceTracker::getThreadLocalEncoder();
+    auto resources = gfxstream::vk::ResourceTracker::get();
+    if (needsBufferInfoSanitize(pDescriptorWrites, descriptorWriteCount)) {
+        std::vector<VkWriteDescriptorSet> sanitizedWrites =
+            transformDescriptorSetList(pDescriptorWrites, descriptorWriteCount);
         resources->on_vkUpdateDescriptorSets(vkEnc, device, descriptorWriteCount,
-                                             internal_pDescriptorWrites.data(), descriptorCopyCount,
+                                             sanitizedWrites.data(), descriptorCopyCount,
                                              pDescriptorCopies);
-    }
-}
-
-/*
- * Override vk_common_SetDebugUtilsObjectNameEXT.
- *
- * Mesa's common implementation assumes every Vulkan object handle is a pointer
- * to a vk_object_base. In gfxstream, only a subset of objects carry a Mesa
- * wrapper; all other non-dispatchable handles are opaque host handles. Passing
- * such a handle to the common path causes a null-pointer dereference.
- *
- * For wrapped objects we delegate to the common implementation. For unwrapped
- * objects we return VK_SUCCESS as a no-op; the names would only become useful
- * once guest-to-host forwarding is implemented.
- */
-VkResult gfxstream_vk_SetDebugUtilsObjectNameEXT(VkDevice device,
-                                                 const VkDebugUtilsObjectNameInfoEXT* pNameInfo) {
-    MESA_TRACE_SCOPE("vkSetDebugUtilsObjectNameEXT");
-    /*
-     * These object types have a gfxstream Mesa wrapper containing a
-     * vk_object_base, so the common implementation can safely dereference
-     * the handle. This list corresponds to the gfxstream_vk_* structs
-     * defined in gfxstream_vk_private.h.
-     */
-    switch (pNameInfo->objectType) {
-        case VK_OBJECT_TYPE_INSTANCE:
-        case VK_OBJECT_TYPE_PHYSICAL_DEVICE:
-        case VK_OBJECT_TYPE_DEVICE:
-        case VK_OBJECT_TYPE_QUEUE:
-        case VK_OBJECT_TYPE_COMMAND_BUFFER:
-        case VK_OBJECT_TYPE_COMMAND_POOL:
-        case VK_OBJECT_TYPE_BUFFER:
-        case VK_OBJECT_TYPE_FENCE:
-        case VK_OBJECT_TYPE_SEMAPHORE:
-            return vk_common_SetDebugUtilsObjectNameEXT(device, pNameInfo);
-        default:
-            return VK_SUCCESS;
+    } else {
+        resources->on_vkUpdateDescriptorSets(vkEnc, device, descriptorWriteCount, pDescriptorWrites,
+                                             descriptorCopyCount, pDescriptorCopies);
     }
 }

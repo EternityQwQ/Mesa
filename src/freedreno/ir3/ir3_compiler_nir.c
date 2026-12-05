@@ -872,6 +872,27 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
          dst = ir3_MAD_S24_rpt(b, dst_sz, src[0], 0, src[1], 0, src[2], 0);
       }
       break;
+   case nir_op_umad24:
+      if (use_shared) {
+         dst = ir3_ADD_U_rpt(b, dst_sz,
+                             ir3_MUL_U24_rpt(b, dst_sz, src[0], 0, src[1], 0),
+                             0, src[2], 0);
+      } else {
+         dst = ir3_MAD_U24_rpt(b, dst_sz, src[0], 0, src[1], 0, src[2], 0);
+      }
+      break;
+   case nir_op_imad:
+      compile_assert(ctx, alu->def.bit_size == 8 || alu->def.bit_size == 16);
+      if (use_shared) {
+         struct ir3_instruction_rpt mul =
+            ir3_MUL_U24_rpt(b, dst_sz, src[0], 0, src[1], 0);
+         set_dst_flags(mul.rpts, dst_sz, IR3_REG_HALF);
+
+         dst = ir3_ADD_U_rpt(b, dst_sz, mul, 0, src[2], 0);
+      } else {
+         dst = ir3_MAD_U16_rpt(b, dst_sz, src[0], 0, src[1], 0, src[2], 0);
+      }
+      break;
    case nir_op_imul:
       compile_assert(ctx, alu->def.bit_size == 8 || alu->def.bit_size == 16);
       dst = ir3_MUL_S24_rpt(b, dst_sz, src[0], 0, src[1], 0);
@@ -1267,10 +1288,10 @@ emit_intrinsic_load_ubo(struct ir3_context *ctx, nir_intrinsic_instr *intr,
                         struct ir3_instruction **dst)
 {
    struct ir3_builder *b = &ctx->build;
-   struct ir3_instruction *base_lo, *base_hi, *addr, *src0, *src1;
+   struct ir3_instruction *base, *addr, *src0, *src1;
    const struct ir3_const_state *const_state = ir3_const_state(ctx->so);
    unsigned ubo = ir3_const_reg(const_state, IR3_CONST_ALLOC_UBO_PTRS, 0);
-   const unsigned ptrsz = ir3_pointer_size(ctx->compiler);
+   assert(ir3_pointer_size(ctx->compiler) == 1);
 
    int off = 0;
 
@@ -1278,17 +1299,13 @@ emit_intrinsic_load_ubo(struct ir3_context *ctx, nir_intrinsic_instr *intr,
    src0 = ir3_get_src(ctx, &intr->src[0])[0];
    if (is_same_type_mov(src0, false) &&
        (src0->srcs[0]->flags & IR3_REG_IMMED)) {
-      base_lo = create_uniform(b, ubo + (src0->srcs[0]->iim_val * ptrsz));
-      base_hi = create_uniform(b, ubo + (src0->srcs[0]->iim_val * ptrsz) + 1);
+      base = create_uniform(b, ubo + (src0->srcs[0]->iim_val));
    } else {
-      base_lo = create_uniform_indirect(b, ubo, TYPE_U32,
-                                        ir3_get_addr0(ctx, src0, ptrsz));
-      base_hi = create_uniform_indirect(b, ubo + 1, TYPE_U32,
-                                        ir3_get_addr0(ctx, src0, ptrsz));
+      base = create_uniform_indirect(b, ubo, TYPE_U32,
+                                        ir3_get_addr0(ctx, src0, 1));
    }
 
-   /* note: on 32bit gpu's base_hi is ignored and DCE'd */
-   addr = base_lo;
+   addr = base;
 
    if (nir_src_is_const(intr->src[1])) {
       off += nir_src_as_uint(intr->src[1]);
@@ -1308,20 +1325,6 @@ emit_intrinsic_load_ubo(struct ir3_context *ctx, nir_intrinsic_instr *intr,
       unsigned off2 = off + (intr->num_components * 4) - 1024;
       addr = ir3_ADD_S(b, addr, 0, create_immed(b, off2), 0);
       off -= off2;
-   }
-
-   if (ptrsz == 2) {
-      struct ir3_instruction *carry;
-
-      /* handle 32b rollover, ie:
-       *   if (addr < base_lo)
-       *      base_hi++
-       */
-      carry = ir3_CMPS_U(b, addr, 0, base_lo, 0);
-      carry->cat2.condition = IR3_COND_LT;
-      base_hi = ir3_ADD_S(b, base_hi, 0, carry, 0);
-
-      addr = ir3_collect(b, addr, base_hi);
    }
 
    for (int i = 0; i < intr->num_components; i++) {
@@ -4008,7 +4011,6 @@ emit_tex(struct ir3_context *ctx, nir_tex_instr *tex)
    if (tex->op == nir_texop_txf_ms_fb) {
       compile_assert(ctx, ctx->so->type == MESA_SHADER_FRAGMENT);
 
-      ctx->so->fb_read = true;
       if (ctx->compiler->options.bindless_fb_read_descriptor >= 0) {
          ctx->so->bindless_tex = true;
          info.flags = IR3_INSTR_B;
@@ -4036,17 +4038,27 @@ emit_tex(struct ir3_context *ctx, nir_tex_instr *tex)
          if (tex->texture_non_uniform) {
             info.flags |= IR3_INSTR_NONUNIF;
          }
+         ctx->so->num_samp++;
       } else {
-         /* Otherwise append a sampler to be patched into the texture
-          * state:
+         /* Otherwise append a sampler per render target to be patched into
+          * the texture state:
           */
-         info.samp_tex =
-            ir3_collect(b, create_immed_typed(b, ctx->so->num_samp, TYPE_U16),
-                        create_immed_typed(b, ctx->so->num_samp, TYPE_U16));
+         int base_index =
+            nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+         compile_assert(ctx, nir_src_is_const(tex->src[base_index].src));
+
+         if (!ctx->so->fb_read)
+            ctx->so->fb_read_base = ctx->so->num_samp;
+
+         unsigned slot = ctx->so->fb_read_base +
+                         nir_src_as_uint(tex->src[base_index].src);
+         info.samp_tex = ir3_collect(b, create_immed_typed(b, slot, TYPE_U16),
+                                     create_immed_typed(b, slot, TYPE_U16));
          info.flags = IR3_INSTR_S2EN;
+         ctx->so->num_samp = MAX2(ctx->so->num_samp, (int)slot + 1);
       }
 
-      ctx->so->num_samp++;
+      ctx->so->fb_read = true;
    } else {
       info = get_tex_samp_tex_src(ctx, tex);
    }
@@ -5830,6 +5842,37 @@ apply_QCTDD13523866(struct ir3_context *ctx)
    }
 }
 
+static bool
+writes_3d_image(nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_bindless_image_store:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
+            case nir_intrinsic_bindless_image_atomic_swap:
+               if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_3D ||
+                   nir_intrinsic_image_array(intr))
+                  return true;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
 int
 ir3_compile_shader_nir(struct ir3_compiler *compiler,
                        struct ir3_shader *shader,
@@ -6308,6 +6351,7 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
          ir3_find_sysval_regid(so, SYSTEM_VALUE_LOCAL_INVOCATION_ID);
       so->cs.work_group_id =
          ir3_find_sysval_regid(so, SYSTEM_VALUE_WORKGROUP_ID);
+      so->cs.writes_3d_image = writes_3d_image(ctx->s);
    } else {
       so->vtxid_base = ir3_find_sysval_regid(so, SYSTEM_VALUE_VERTEX_ID_ZERO_BASE);
    }

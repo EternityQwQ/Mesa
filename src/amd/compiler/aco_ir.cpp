@@ -1787,7 +1787,7 @@ parse_depctr_wait(const Instruction* instr)
    } else if (instr->isVALU()) {
       res.sa_exec = 0;
       for (const Definition& def : instr->definitions) {
-         if (def.regClass().type() == RegType::sgpr) {
+         if (def.regClass().type() == RegType::sgpr && def.physReg() != sgpr_null) {
             res.sa_sdst = 0;
             /* Notably, this is the only exception, even VALU that
              * reads exec doesn't implicitly wait for va_exec.
@@ -1911,10 +1911,10 @@ create_instruction(aco_opcode opcode, Format format, uint32_t num_operands,
    inst->opcode = opcode;
    inst->format = format;
 
-   uint16_t operands_offset = size - offsetof(Instruction, operands);
-   inst->operands = aco::span<Operand>(operands_offset, num_operands);
-   uint16_t definitions_offset = (char*)inst->operands.end() - (char*)&inst->definitions;
-   inst->definitions = aco::span<Definition>(definitions_offset, num_definitions);
+   Operand* operands = (Operand*)((uint8_t*)data + size);
+   new (&inst->operands) decltype(inst->operands)(operands, num_operands);
+   Definition* definitions = (Definition*)inst->operands.end();
+   new (&inst->definitions) decltype(inst->definitions)(definitions, num_definitions);
 
    return inst;
 }

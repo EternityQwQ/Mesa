@@ -103,6 +103,10 @@ radv_sparse_enabled(const struct radv_physical_device *pdev)
    if (instance->queue_disable_flags & RADV_QUEUE_DISABLE_SPARSE)
       return false;
 
+   /* Vulkan requires at least 2 GiB of sparse address space. */
+   if (pdev->info.sparse_va_size < (1ull << 31))
+      return false;
+
    return pdev->info.has_sparse || (instance->experimental_flags & RADV_EXPERIMENTAL_SPARSE);
 }
 
@@ -679,7 +683,7 @@ radv_get_binning_settings(const struct radv_physical_device *pdev, struct radv_b
    settings->fpovs_per_batch = 63;
 }
 
-static bool
+bool
 radv_msrtss_enabled(const struct radv_physical_device *pdev)
 {
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
@@ -1856,7 +1860,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .maxMemoryAllocationCount = UINT32_MAX,
       .maxSamplerAllocationCount = 64 * 1024,
       .bufferImageGranularity = 1,
-      .sparseAddressSpaceSize = enable_sparse ? pdev->info.virtual_address_max : 0,
+      .sparseAddressSpaceSize = enable_sparse ? pdev->info.sparse_va_size : 0,
       .maxBoundDescriptorSets = MAX_SETS,
       .maxPerStageDescriptorSamplers = max_descriptor_set_size,
       .maxPerStageDescriptorUniformBuffers = max_descriptor_set_size,
@@ -2040,7 +2044,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .filterMinmaxImageComponentMapping = pdev->info.gfx_level >= GFX9,
       .filterMinmaxSingleComponentFormats = true,
       .maxTimelineSemaphoreValueDifference = UINT64_MAX,
-      .framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT,
+      .framebufferIntegerColorSampleCounts = sample_counts,
 
       /* Vulkan 1.3 */
       .minSubgroupSize = pdev->info.gfx_level >= GFX10 ? 32 : 64,
@@ -2310,10 +2314,10 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .combinedImageSamplerDescriptorSize = radv_get_combined_image_sampler_desc_size(pdev),
       .sampledImageDescriptorSize = radv_get_sampled_image_desc_size(pdev),
       .storageImageDescriptorSize = RADV_STORAGE_IMAGE_DESC_SIZE,
-      .uniformTexelBufferDescriptorSize = RADV_BUFFER_DESC_SIZE,
-      .robustUniformTexelBufferDescriptorSize = RADV_BUFFER_DESC_SIZE,
-      .storageTexelBufferDescriptorSize = RADV_BUFFER_DESC_SIZE,
-      .robustStorageTexelBufferDescriptorSize = RADV_BUFFER_DESC_SIZE,
+      .uniformTexelBufferDescriptorSize = radv_get_texel_buffer_desc_size(pdev),
+      .robustUniformTexelBufferDescriptorSize = radv_get_texel_buffer_desc_size(pdev),
+      .storageTexelBufferDescriptorSize = radv_get_texel_buffer_desc_size(pdev),
+      .robustStorageTexelBufferDescriptorSize = radv_get_texel_buffer_desc_size(pdev),
       .uniformBufferDescriptorSize = RADV_BUFFER_DESC_SIZE,
       .robustUniformBufferDescriptorSize = RADV_BUFFER_DESC_SIZE,
       .storageBufferDescriptorSize = RADV_BUFFER_DESC_SIZE,
@@ -2583,6 +2587,7 @@ static const uint32_t driconf_device_versions[] = {
    [GFX11_7] = 117,
    [GFX12] = 120,
    [GFX12_1] = 121,
+   [GFX13] = 130,
 };
 // clang-format on
 
@@ -3807,10 +3812,11 @@ radv_GetPhysicalDeviceDescriptorSizeEXT(VkPhysicalDevice physicalDevice, VkDescr
       return pdev->vk.properties.imageDescriptorSize;
    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
       return RADV_STORAGE_IMAGE_DESC_SIZE;
-   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      return radv_get_texel_buffer_desc_size(pdev);
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
    case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
       return pdev->vk.properties.bufferDescriptorSize;
    default:

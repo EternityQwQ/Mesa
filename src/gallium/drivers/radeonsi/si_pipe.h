@@ -137,6 +137,10 @@ enum
    DBG_NO_FAST_DISPLAY_LIST,
    DBG_NO_DMA_SHADERS,
    DBG_IB_CACHES_FLUSH,
+   DBG_BO_HISTORY,
+   DBG_BO_LIST_ALL,
+   DBG_NO_COMPUTE,
+   DBG_NO_DMA,
 
    /* 3D engine options: */
    DBG_NO_NGG,
@@ -158,7 +162,6 @@ enum
    DBG_DCC_STORE,
    DBG_NO_DCC_MSAA,
    DBG_NO_FMASK,
-   DBG_NO_DMA,
 
    DBG_FORCE_GFX_BLIT,
    DBG_FORCE_COMPUTE_BLIT,
@@ -175,6 +178,8 @@ enum
    DBG_SAFE,
    DBG_SAFER,
    DBG_SAFEST,
+
+   DBG_USE_RADEON,
 
    DBG_COUNT
 };
@@ -854,7 +859,8 @@ struct si_small_prim_cull_info {
 struct si_vertex_state {
    struct pipe_vertex_state b;
    struct si_vertex_elements velems;
-   uint32_t descriptors[4 * SI_MAX_ATTRIBS];
+   /* GFX13: 5 dwords per descriptor; GFX6-12: 4 dwords per descriptor. */
+   uint32_t descriptors[5 * SI_MAX_ATTRIBS];
 };
 
 typedef void (*pipe_draw_vertex_state_func)(struct pipe_context *ctx,
@@ -1513,7 +1519,8 @@ void si_auto_log_cs(void *data, struct u_log_context *log);
 void si_log_hw_flush(struct si_context *sctx);
 void si_init_debug_functions(struct si_context *sctx);
 void si_check_vm_faults(struct si_context *sctx, struct radeon_saved_cs *saved);
-void si_print_current_ib(struct si_context *sctx, FILE *f);
+void si_print_current_ib(struct si_context *sctx, struct radeon_cmdbuf *cs,
+                         enum amd_ip_type ip_type, FILE *f);
 
 /* si_debug_gfx_compute.c */
 MESAPROC bool si_replace_shader(unsigned num, struct si_shader_binary *binary) TAILB;
@@ -1980,13 +1987,30 @@ static inline unsigned si_get_num_coverage_samples(struct si_context *sctx)
    return 1;
 }
 
+static inline unsigned
+si_buffer_desc_size_in_dw(enum amd_gfx_level gfx_level)
+{
+   /* On GFX13, vertex and texel buffer descriptors require a separate format dword
+    * used by formatted buffer loads and stores.
+    */
+   return 4 + (gfx_level >= GFX13);
+}
+
 static unsigned ALWAYS_INLINE
 si_num_vbos_in_user_sgprs_inline(enum amd_gfx_level gfx_level)
 {
    /* This decreases CPU overhead if all descriptors are in user SGPRs because we don't
     * have to allocate and count references for the upload buffer.
+    *
+    * Note that GFX13 supports up to 4 vbo descriptors with 4 format dwords and GFX9-12
+    * support up to 5 in user SGPRS.
     */
-   return gfx_level >= GFX9 ? 5 : 1;
+   if (gfx_level >= GFX13)
+      return ARRAY_SIZE(((union si_vbo_args *)0)->gfx13.descriptors);
+   else if (gfx_level >= GFX9)
+      return ARRAY_SIZE(((union si_vbo_args *)0)->gfx9.descriptors);
+   else
+      return ARRAY_SIZE(((union si_vbo_args *)0)->gfx6.descriptors);
 }
 
 static inline

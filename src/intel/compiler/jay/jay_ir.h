@@ -41,14 +41,17 @@ enum PACKED jay_file {
 
    /* Non-SSA files below: */
 
+   /** "Scalar" ARF register for send gather */
+   GATHER = 10 | JAY_UNIFORM,
+
    /** Inputs within Jay unit tests */
-   TEST_FILE = 10,
+   TEST_FILE = 12,
 
    /** Architecture registers: direct access scalar */
-   J_ARF = 10 | JAY_UNIFORM,
+   J_ARF = 12 | JAY_UNIFORM,
 
    /* Immediate value */
-   J_IMM = 12 | JAY_UNIFORM,
+   J_IMM = 14 | JAY_UNIFORM,
 
    JAY_FILE_LAST = J_IMM,
    JAY_NUM_SSA_FILES = J_ADDRESS + 1,
@@ -85,6 +88,7 @@ jay_normalize_uflag(enum jay_file x)
 #define JAY_MAX_PHYS_GRF             (256)
 #define JAY_MAX_ACCUMS               (4)
 #define JAY_NR_POSTRA_LIVE           (JAY_MAX_ACCUMS + (JAY_MAX_PHYS_GRF * 2))
+#define JAY_MAX_GATHERS              (16)
 #define JAY_NUM_UGPR                 (1024)
 #define JAY_REG_BITS                 (17)
 
@@ -153,29 +157,6 @@ typedef struct jay_def {
    enum jay_size size:1;
 } jay_def;
 static_assert(sizeof(jay_def) == 8, "packed");
-
-/*
- * Construct an jay_def representing contiguous bare registers with no
- * associated SSA index, for use post-RA only.
- */
-static inline jay_def
-jay_bare_regs(enum jay_file file, uint16_t reg, unsigned count)
-{
-   assert(count > 0);
-   return (jay_def) {
-      ._payload = JAY_SENTINEL,
-      .reg = reg,
-      .file = file,
-      .num_values_m1 = count - 1,
-      .size = JAY_SIZE_32,
-   };
-}
-
-static inline jay_def
-jay_bare_reg(enum jay_file file, uint16_t reg)
-{
-   return jay_bare_regs(file, reg, 1);
-}
 
 /*
  * Set the register for a def (called by RA only). This drops the collect
@@ -344,6 +325,29 @@ jay_contiguous_def(enum jay_file file,
       .num_values_m1 = count - 1,
       .size = jay_size_from_bits(size),
    };
+}
+
+/*
+ * Construct an jay_def representing contiguous bare registers with no
+ * associated SSA index, for use post-RA only.
+ */
+static inline jay_def
+jay_bare_regs(enum jay_file file, unsigned size, uint16_t reg, unsigned count)
+{
+   assert(count > 0);
+   return (jay_def) {
+      ._payload = JAY_SENTINEL,
+      .reg = reg,
+      .file = file,
+      .num_values_m1 = count - 1,
+      .size = jay_size_from_bits(size),
+   };
+}
+
+static inline jay_def
+jay_bare_reg(enum jay_file file, unsigned size, uint16_t reg)
+{
+   return jay_bare_regs(file, size, reg, 1);
 }
 
 /*
@@ -728,10 +732,10 @@ jay_src_type(const jay_inst *I, unsigned s)
    }
 
    if (I->op == JAY_OPCODE_SEND) {
-      if (s < 2)
+      if (s < 3)
          return JAY_TYPE_U32;
-      else if (s < 4)
-         return s == 3 ? jay_send_type_1(I) : jay_send_type_0(I);
+      else
+         return s < jay_send_split(I) ? jay_send_type_0(I) : jay_send_type_1(I);
    }
 
    /* Shifts are always small even with 64-bit destinations */
@@ -744,8 +748,8 @@ jay_src_type(const jay_inst *I, unsigned s)
    /* TODO: Do we want to allow zero-extension generally? */
    if (I->op == JAY_OPCODE_AND_U32_U16)
       return JAY_TYPE_U16;
-   else if (I->op == JAY_OPCODE_AND_SN_S32 && s == 0)
-      return jay_type(JAY_TYPE_S, jay_and_sN_s32_n(I));
+   else if (I->op == JAY_OPCODE_AND_SN && s == 0)
+      return jay_type(JAY_TYPE_S, jay_and_sN_n(I));
 
    /* Mixed-signedness integer dot product opcode */
    if (I->op == JAY_OPCODE_DP4A_SU && s == 2)
@@ -866,12 +870,12 @@ jay_lookup_block(const struct jay_partition *p,
  */
 typedef struct jay_shader {
    mesa_shader_stage stage;
+   struct intel_shader_info info;
    struct list_head functions;
    const struct intel_device_info *devinfo;
-   union brw_any_prog_data *prog_data;
+   const struct jay_compile_params *params;
    debug_archiver *archiver;
    unsigned spills, fills;
-   unsigned scratch_size;
    unsigned payload_gprs, payload_ugprs, push_grfs;
 
    /**
@@ -989,7 +993,8 @@ jay_is_shuffle_like(const jay_inst *I)
    return I->op == JAY_OPCODE_SHUFFLE ||
           I->op == JAY_OPCODE_QUAD_SWIZZLE ||
           I->op == JAY_OPCODE_BROADCAST_IMM ||
-          I->op == JAY_OPCODE_MOV_INDIRECT;
+          I->op == JAY_OPCODE_MOV_INDIRECT ||
+          I->op == JAY_OPCODE_MOVI;
 }
 
 static inline bool
@@ -1227,14 +1232,20 @@ jay_def_stride(const jay_shader *shader, jay_def x)
    return jay_lookup_block(&shader->partition, x.reg, GPR).stride;
 }
 
-static inline enum jay_type
-jay_flag_type(jay_function *func)
+static inline unsigned
+jay_flag_bits(jay_function *func)
 {
    /* Flags can only be addressed as UW or UD as ARF sources, so we use 16-bit
     * values for flags even in SIMD8 - going smaller is pointless and opens us
     * up to GEN's many wonderful byte regioning restrictions.
     */
-   return jay_type(JAY_TYPE_U, MAX2(func->shader->dispatch_width, 16));
+   return MAX2(func->shader->dispatch_width, 16);
+}
+
+static inline enum jay_type
+jay_flag_type(jay_function *func)
+{
+   return jay_type(JAY_TYPE_U, jay_flag_bits(func));
 }
 
 /* Represents an allocated register number with file in the top 3 bits. */
@@ -1701,7 +1712,8 @@ jay_footprint_base(jay_shader *shader, enum jay_file file)
    return (file > GPR ? (shader->num_regs[GPR] * jay_grf_per_gpr(shader)) : 0) +
           (file > UGPR ? shader->num_regs[UGPR] : 0) +
           (file > FLAG ? shader->num_regs[FLAG] : 0) +
-          (file > ACCUM ? 2 * JAY_MAX_ACCUMS : 0);
+          (file > ACCUM ? 2 * JAY_MAX_ACCUMS : 0) +
+          (file > GATHER ? JAY_MAX_GATHERS : 0);
 }
 
 static inline struct jay_footprint
@@ -1712,7 +1724,11 @@ jay_def_to_footprint(jay_function *func,
 {
    struct jay_footprint r = { 0 };
 
-   if (x.file == GPR || x.file == UGPR || x.file == ACCUM || x.file == FLAG) {
+   if (x.file == GPR ||
+       x.file == UGPR ||
+       x.file == ACCUM ||
+       x.file == FLAG ||
+       x.file == GATHER) {
       r.base = jay_footprint_base(func->shader, x.file) + x.reg;
       r.count = 1;
       r.width = jay_num_regs(x);
@@ -1748,4 +1764,19 @@ jay_def_to_footprint(jay_function *func,
    }
 
    return r;
+}
+
+/* Ideally, the compiler output should be deterministic, hashing the block index
+ * is a decent way to choose a randomized starting point.
+ */
+static inline unsigned
+hash_block_index(const jay_block *block)
+{
+   unsigned index = block->index;
+   index ^= index >> 16;
+   index *= 0x85ebca6b;
+   index ^= index >> 13;
+   index *= 0xc2b2ae35;
+   index ^= index >> 16;
+   return index;
 }

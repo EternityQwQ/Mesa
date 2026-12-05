@@ -637,11 +637,12 @@ alu_to_msl(struct nir_to_msl_ctx *ctx, nir_alu_instr *instr)
       P(ctx, " ? 1.0 : 0.0");
       break;
    case nir_op_bcsel:
-      /* KK_WORKAROUND_10 All shaders will have buf0 bound */
+      alu_src_to_msl(ctx, instr, 0);
+      /* KK_WORKAROUND_10 All shaders will have buf0 bound. Must come after the
+       * condition, see docs. */
       if (!(ctx->disabled_workarounds & BITFIELD_BIT(10)) &&
           ctx->shader->info.stage == MESA_SHADER_COMPUTE)
-         P(ctx, "(ulong)&buf0.contents[0] && ");
-      alu_src_to_msl(ctx, instr, 0);
+         P(ctx, " && (ulong)&buf0.contents[0]");
       P(ctx, " ? ");
       alu_src_to_msl(ctx, instr, 1);
       P(ctx, " : ");
@@ -1742,6 +1743,9 @@ intrinsic_to_msl(struct nir_to_msl_ctx *ctx, nir_intrinsic_instr *instr)
       P(ctx, ", 3);\n");
       break;
    case nir_intrinsic_reduce:
+      /* Metal's simd_* reductions always cover the whole simdgroup */
+      assert(nir_intrinsic_cluster_size(instr) == 0 ||
+             nir_intrinsic_cluster_size(instr) >= 32);
       switch (nir_intrinsic_reduction_op(instr)) {
       case nir_op_iadd:
       case nir_op_fadd:
@@ -2229,7 +2233,6 @@ msl_preprocess_nir(struct nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
             nir_shader_get_entrypoint(nir), nir_var_shader_out);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
    NIR_PASS(_, nir, nir_split_array_vars, nir_var_function_temp);
    NIR_PASS(_, nir, nir_split_per_member_structs);
@@ -2270,7 +2273,6 @@ msl_preprocess_nir(struct nir_shader *nir)
 
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_var_copies);
-   NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_memcpy);
 
    NIR_PASS(_, nir, nir_split_array_vars,
@@ -2299,7 +2301,6 @@ msl_optimize_nir(struct nir_shader *nir)
    do {
       progress = false;
 
-      NIR_PASS(progress, nir, nir_split_var_copies);
       NIR_PASS(progress, nir, nir_split_struct_vars, nir_var_function_temp);
       NIR_PASS(progress, nir, nir_lower_var_copies);
       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
@@ -2459,10 +2460,7 @@ predeclare_ssa_values(struct nir_to_msl_ctx *ctx, nir_function_impl *impl)
             const char *type = msl_type_for_def(ctx->types, def);
             if (!type)
                continue;
-            if (msl_def_is_sampler(ctx, def)) {
-               P_IND(ctx, "%s t%u;\n", type, def->index);
-            } else
-               P_IND(ctx, "%s t%u = %s(0);\n", type, def->index, type);
+            P_IND(ctx, "%s t%u;\n", type, def->index);
          }
       }
    }

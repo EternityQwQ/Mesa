@@ -21,6 +21,7 @@ class Opcode:
     side_effects: bool
     _2src_commutative: bool
     no_mask: bool
+    split_src: bool
     extra_struct: list[tuple[str, str]]
 
 
@@ -38,6 +39,7 @@ class Props(enum.IntEnum):
     NEGATE = NEGATE0 | NEGATE1 | NEGATE2 | NEGATE3
     NO_DEST = SIDE_EFFECTS | NO_DEST_
     NO_MASK = 1 << 9
+    SPLIT_SRC = 1 << 10
 
 
 _opcodes: dict[str, Opcode] = {}
@@ -62,6 +64,7 @@ def op(name: str, num_srcs: int, types: str | None = None,
                             bool(props & Props.SIDE_EFFECTS),
                             bool(props & Props.COMMUTATIVE),
                             bool(props & Props.NO_MASK),
+                            bool(props & Props.SPLIT_SRC),
                             extra_struct_)
 
 
@@ -110,7 +113,7 @@ op('max',        2, 'u32 s32 u64 s64 u16 s16 f32 f64 f16 bf16',
 op('min',        2, 'u32 s32 u64 s64 u16 s16 f32 f64 f16 bf16',
    Props.NEGATE | Props.SAT | Props.COMMUTATIVE)
 op('mov',        1, 'u1 u16 u32 u64', Props.NEGATE0 | Props.CMOD)
-op('modifier',   1, 'f32 f64 f16 s16 s32 s64 u16 u32 u64 s8',
+op('modifier',   1, 'f32 f64 f16 s16 s32 s64 u16 u32 u64',
    Props.NEGATE | Props.SAT | Props.CMOD)
 op('mul',        2, 'u16 s16 f32 f64 f16 bf16',
    Props.NEGATE | Props.SAT | Props.CMOD | Props.COMMUTATIVE)
@@ -147,7 +150,8 @@ for n in ['brd', 'illegal', 'goto', 'join', 'if', 'else',
 
 op('halt', 0, None, Props.NO_DEST, ['bool predicate_all'])
 
-op('send', 4, None, Props.SIDE_EFFECTS, [
+# Sources: MsgDesc, ExMsgDesc, scalar or null, payload 0..n
+op('send', 0, None, Props.SIDE_EFFECTS, [
     'uint32_t desc_imm',
     'uint32_t ex_desc_imm',
     'gen_sfid sfid',
@@ -159,8 +163,9 @@ op('send', 4, None, Props.SIDE_EFFECTS, [
     'bool has_header',
     'enum jay_type type_0',
     'enum jay_type type_1',
+    'uint8_t split',
     'uint8_t explicit_simd_width',
-    'bool pad[2]',
+    'bool pad[1]',
 ])
 
 # Used during RA to model the register cost for packing mlen/ex_mlen
@@ -169,29 +174,31 @@ op('pack_mlen', 2, 'u32', Props.NEGATE)
 
 op('reloc',   0, 'u32 u64', 0, ['unsigned param', 'unsigned base'])
 op('preload', 0, 'u32',     0, ['unsigned reg'])
-op('deswizzle_odd', 2, 'f32', Props.NO_MASK, ['bool src2_hi'])
+op('deswizzle_odd', 2, 'f32',
+   Props.NO_MASK | Props.SPLIT_SRC, ['bool src2_hi'])
 op('deswizzle_even', 1, 'f32', Props.NO_MASK, ['bool src_hi'])
 
 # Return the UGPR[4] vector base + (0, 1, 2, 3, 4, 5, 6, 7) as packed 16-bit.
 op('lane_id_8', 0, 'u16', 0, ['unsigned base'])
 
 # Build a GPR by pasting UGPR ranges.
-op('zip', 4, 'u32')
+op('zip', 4, 'u32', Props.SPLIT_SRC)
 
 # Sample ID calculation
-op('extract_byte_per_8lanes', 2, 'u32')
+op('extract_byte_per_8lanes', 2, 'u32', Props.SPLIT_SRC)
 op('shr_odd_subspans_by_4', 1, 'u16')
 op('and_u32_u16', 2, 'u32')
-op('and_sN_s32', 2, 's32', 0, ['unsigned n'])
+op('and_sN', 2, 's16 s32', 0, ['unsigned n'])
 
 # Pixel coord calculations. expand_quad replicates out the per-2x2 values from
 # its source g0.[10...13] and - in the case of SIMD32 - g1.[10...13] into a
 # per-lane value. Then offset_packed_pixel_coords adds the appropriate packed
 # 2x16-bit offset within each quad, giving 2x16-bit per-lane coordinates.
-op('expand_quad', 2, 'u32')
+op('expand_quad', 2, 'u32', Props.SPLIT_SRC)
 op('offset_packed_pixel_coords', 2, 'u32', Props.NO_MASK)
 op("coarse_pixel_corners", 1, 'u32')
-op('extract_subspan_info', 2, 'u32', Props.CMOD, ['uint16_t mask'])
+op('extract_subspan_info', 2, 'u32',
+   Props.CMOD | Props.SPLIT_SRC, ['uint16_t mask'])
 
 # Phi function representations
 #
@@ -225,18 +232,23 @@ op('phi_dst', 0, 'u1 u16 u32')
 op('unit_test', 1, 'u32', Props.NO_DEST)
 
 # Produces a unstable indeterminate value. Undef in LLVM parlance.
-op('undef', 0, 'u1 u32')
+op('undef', 0, 'u1 u16 u32')
 
-op('not', 1, 'u1 u32', Props.CMOD)
+op('not', 1, 'u1 u16 u32 s16 s32', Props.CMOD)
 
 op('mov_imm64', 0, 'u64', 0, ['uint64_t imm'])
 
 # Indirect move. src0=data, src1=offset in bytes. Clobbers an address reg.
-op('shuffle', 2, 'u1 u8 u16 u32')
+op('shuffle', 2, 'u1 u8 u16 u32', Props.SPLIT_SRC)
 
 # Indirect move directly from the register file. src0=data vector. src1=offset
 # in bytes inside the register file (as an address register).
-op('mov_indirect', 2, 'u8 u16 u32')
+op('mov_indirect', 2, 'u8 u16 u32', Props.SPLIT_SRC)
+
+# Move indexed. src0=data (one GPR within one GRF), src1=a0 window (a0.0 or
+# a0.8) holding per-channel subregister byte offsets. The register base is
+# supplied as the src1 immediate at codegen.
+op('movi', 2, 'u32', Props.SPLIT_SRC)
 
 # Shuffle with a constant lane index.
 op('broadcast_imm', 1, 'u1 u32', 0, ['unsigned lane'])

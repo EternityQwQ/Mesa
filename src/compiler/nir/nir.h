@@ -201,9 +201,16 @@ typedef enum {
  * Descriptor types.
  */
 typedef enum {
-   nir_descriptor_type_uniform_buffer = 0,
-   nir_descriptor_type_storage_buffer = 1,
-   nir_descriptor_type_acceleration_structure = 2,
+   nir_descriptor_type_invalid = 0,
+   nir_descriptor_type_uniform_buffer = 1,
+   nir_descriptor_type_storage_buffer = 2,
+   nir_descriptor_type_acceleration_structure = 3,
+   nir_descriptor_type_sampler = 4,
+   nir_descriptor_type_storage_texel_buffer = 5,
+   nir_descriptor_type_uniform_texel_buffer = 6,
+   nir_descriptor_type_input_attachment = 7,
+   nir_descriptor_type_storage_image = 8,
+   nir_descriptor_type_sampled_image = 9,
 } nir_descriptor_type;
 
 /**
@@ -1267,12 +1274,12 @@ nir_src_num_components(nir_src src)
    return src.ssa->num_components;
 }
 
-nir_block *nir_src_get_block(nir_src *src);
+nir_block *nir_src_get_block(const nir_src *src);
 
-bool nir_def_is_divergent_at_use_block(nir_def *def, nir_block *block);
+bool nir_def_is_divergent_at_use_block(const nir_def *def, const nir_block *block);
 
 static inline bool
-nir_src_is_divergent(nir_src *src)
+nir_src_is_divergent(const nir_src *src)
 {
    return nir_def_is_divergent_at_use_block(src->ssa, nir_src_get_block(src));
 }
@@ -2432,6 +2439,8 @@ bool nir_intrinsic_can_reorder(nir_intrinsic_instr *instr);
 bool nir_instr_can_speculate(nir_instr *instr);
 bool nir_intrinsic_writes_external_memory(const nir_intrinsic_instr *instr);
 
+bool nir_instr_can_change_active_invocations(nir_instr *instr);
+
 static inline bool
 nir_intrinsic_has_semantic(const nir_intrinsic_instr *intr,
                            nir_intrinsic_semantic_flag flag)
@@ -3246,7 +3255,7 @@ nir_def_instr(const nir_def *def)
 #endif
 
 static inline nir_block *
-nir_def_block(nir_def *def)
+nir_def_block(const nir_def *def)
 {
    return nir_def_instr(def)->block;
 }
@@ -3539,6 +3548,13 @@ nir_alu_src_comp_get_uint(nir_alu_src src, unsigned comp, uint64_t *value)
    }
 
    return false;
+}
+
+static inline double
+nir_alu_src_comp_as_float(nir_alu_src src, unsigned comp)
+{
+   nir_scalar scalar = nir_scalar_resolved(src.src.ssa, src.swizzle[comp]);
+   return nir_scalar_as_float(scalar);
 }
 
 typedef struct nir_binding {
@@ -3962,6 +3978,8 @@ typedef struct nir_loop {
     */
    bool divergent_continue;
    bool divergent_break;
+
+   uint8_t pass_flags;
 } nir_loop;
 
 static inline bool
@@ -5290,8 +5308,24 @@ nir_loop_successor_block(nir_loop *loop)
 nir_if *nir_block_get_following_if(nir_block *block);
 
 nir_loop *nir_block_get_following_loop(nir_block *block);
+nir_loop *nir_find_next_loop(nir_block *block);
+
+/* Macros for visiting loops. */
+
+#define nir_foreach_loop(loop, impl)                                \
+   for (nir_loop *loop = nir_find_next_loop(nir_start_block(impl)); \
+        loop != NULL;                                               \
+        loop = nir_find_next_loop(nir_loop_first_block(loop)))
+
+/* This skips nested loops. */
+#define nir_foreach_outermost_loop(loop, impl)                      \
+   for (nir_loop *loop = nir_find_next_loop(nir_start_block(impl)); \
+        loop != NULL;                                               \
+        loop = nir_find_next_loop(nir_loop_successor_block(loop)))
 
 nir_block **nir_block_get_predecessors_sorted(const nir_block *block, void *mem_ctx);
+
+nir_loop *nir_get_loop_from_first_loop_block(nir_block *block);
 
 void nir_index_ssa_defs(nir_function_impl *impl);
 unsigned nir_index_instrs(nir_function_impl *impl);
@@ -5677,7 +5711,6 @@ bool nir_opt_group_loads(nir_shader *shader, nir_load_grouping grouping,
 
 bool nir_shrink_vec_array_vars(nir_shader *shader, nir_variable_mode modes);
 bool nir_split_array_vars(nir_shader *shader, nir_variable_mode modes);
-bool nir_split_var_copies(nir_shader *shader);
 bool nir_separate_merged_clip_cull_io(nir_shader *nir);
 bool nir_split_per_member_structs(nir_shader *shader);
 bool nir_split_struct_vars(nir_shader *shader, nir_variable_mode modes);
@@ -5811,6 +5844,13 @@ typedef enum {
     */
    nir_progress_producer = BITFIELD_BIT(0),
    nir_progress_consumer = BITFIELD_BIT(1),
+
+   /* Whether compaction moved a producer output that isn't a generic
+    * varying (VARn or PATCHn) to a different slot or component. This is for
+    * callers that also execute the producer without the consumer, where
+    * those outputs keep their meaning.
+    */
+   nir_progress_producer_builtin_outputs_moved = BITFIELD_BIT(2),
 } nir_opt_varyings_progress;
 
 nir_opt_varyings_progress
@@ -5825,7 +5865,8 @@ void
 nir_opt_varyings_bulk(nir_shader **shaders, uint32_t num_shaders, bool spirv,
                       unsigned max_uniform_comps, unsigned max_ubos,
                       void (*optimize)(nir_shader *, void *),
-                      void *optimize_data);
+                      void *optimize_data,
+                      nir_opt_varyings_progress *pair_progress);
 
 unsigned nir_slot_num_components(gl_varying_slot slot, mesa_shader_stage stage);
 bool nir_slot_is_sysval_output(gl_varying_slot slot,
@@ -6492,6 +6533,8 @@ typedef struct nir_lower_tex_options {
    unsigned lower_y41x_external;
    unsigned lower_sx10_external;
    unsigned lower_sx12_external;
+   unsigned yuv_msb_aligned_external;
+   unsigned yuv_native_unorm_external;
    unsigned bt709_external;
    unsigned bt2020_external;
    unsigned yuv_full_range_external;
@@ -6764,6 +6807,17 @@ typedef struct nir_lower_idiv_options {
     * division lowering
     */
    bool allow_fp16;
+
+   /* Correct 32-bit udiv in fp32.  For hardware where umul_high
+    * expands and frcp/ffma are one instruction.  Reciprocal nudged
+    * down 8 ulp.  Holds for rcp error in [-128, +8] ulp.
+    */
+   bool fp32_udiv_correction;
+
+   /* Skip instructions with a bit size smaller than this. The default 0
+    * lowers all sizes up to 32 bits.
+    */
+   unsigned min_bit_size;
 } nir_lower_idiv_options;
 
 bool nir_lower_idiv(nir_shader *shader, const nir_lower_idiv_options *options);
@@ -7085,9 +7139,10 @@ bool nir_opt_algebraic_before_ffma(nir_shader *shader);
 bool nir_opt_algebraic_before_lower_int64(nir_shader *shader);
 bool nir_opt_algebraic_late(nir_shader *shader);
 bool nir_opt_algebraic_distribute_src_mods(nir_shader *shader);
-bool nir_opt_algebraic_integer_promotion(nir_shader *shader);
+bool nir_opt_algebraic_integer_promotion(nir_shader *shader, unsigned min_bit_size);
 bool nir_opt_reassociate_matrix_mul(nir_shader *shader);
 bool nir_opt_reassociate_for_fma(nir_shader *shader);
+bool nir_opt_algebraic_sorts(nir_shader *shader);
 bool nir_opt_constant_folding(nir_shader *shader);
 
 bool nir_opt_fp_math_ctrl(nir_shader *shader);
@@ -7130,12 +7185,11 @@ bool nir_opt_deref(nir_shader *shader);
 
 bool nir_opt_find_array_copies(nir_shader *shader);
 
+bool nir_def_is_invocation_id(const nir_shader *shader, nir_def *def);
 bool nir_def_is_frag_coord_z(nir_def *def);
 bool nir_opt_fragdepth(nir_shader *shader);
 
 bool nir_opt_gcm(nir_shader *shader, bool value_number);
-
-bool nir_opt_generate_bfi(nir_shader *shader);
 
 bool nir_opt_idiv_const(nir_shader *shader, unsigned min_bit_size);
 
@@ -7193,8 +7247,8 @@ typedef enum {
    nir_move_load_frag_coord =          BITFIELD_BIT(22),
 
    /* The following options only impact load_global/ubo/ssbo. */
-   nir_move_only_convergent =          BITFIELD_BIT(30),
-   nir_move_only_divergent =           BITFIELD_BIT(31),
+   nir_move_only_convergent =          BITFIELD_BIT(23),
+   nir_move_only_divergent =           BITFIELD_BIT(24),
 
    nir_move_all =
       nir_move_const_undef | nir_move_alu | nir_move_copies |

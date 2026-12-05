@@ -403,6 +403,9 @@ check_instr(wait_ctx& ctx, wait_imm& wait, Instruction* instr)
    }
 
    for (const Definition& def : instr->definitions) {
+      if (def.physReg() == sgpr_null)
+         continue;
+
       /* check consecutively written gprs */
       for (unsigned j = 0; j < def.getTemp().size(); j++) {
          PhysReg reg{def.physReg() + j};
@@ -976,6 +979,10 @@ deallocate_vgprs(wait_ctx& ctx, std::vector<aco_ptr<Instruction>>& instructions)
    wait_imm imm;
    imm.combine(bar.imm[ffs(storage_scratch) - 1]);
    imm.combine(bar.imm[ffs(storage_vgpr_spill) - 1]);
+
+   /* Only scratch stores matter, not loads or LDS stores */
+   imm =
+      wait_imm(wait_imm::unset_counter, wait_imm::unset_counter, wait_imm::unset_counter, imm.vs);
 
    /* Waiting for all stores is pointless */
    if (imm.vs == 0)

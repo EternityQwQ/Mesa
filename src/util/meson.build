@@ -343,6 +343,7 @@ if with_perfetto
   files_mesa_util += files(
     'perf/u_perfetto.cc',
     'perf/u_perfetto.h',
+    'perf/u_perfetto_api.h',
   )
   deps_for_libmesa_util += dep_perfetto
 endif
@@ -509,6 +510,7 @@ if with_tests
     'tests/u_debug_stack_test.cpp',
     'tests/u_debug_test.cpp',
     'tests/u_dl_test.cpp',
+    'tests/u_idalloc_test.cpp',
     'tests/u_memstream_test.cpp',
     'tests/u_printf_test.cpp',
     'tests/u_qsort_test.cpp',
