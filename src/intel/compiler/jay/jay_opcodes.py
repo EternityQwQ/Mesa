@@ -22,6 +22,7 @@ class Opcode:
     _2src_commutative: bool
     no_mask: bool
     split_src: bool
+    shuffle: bool
     extra_struct: list[tuple[str, str]]
 
 
@@ -40,6 +41,7 @@ class Props(enum.IntEnum):
     NO_DEST = SIDE_EFFECTS | NO_DEST_
     NO_MASK = 1 << 9
     SPLIT_SRC = 1 << 10
+    SHUFFLE = 1 << 11
 
 
 _opcodes: dict[str, Opcode] = {}
@@ -65,6 +67,7 @@ def op(name: str, num_srcs: int, types: str | None = None,
                             bool(props & Props.COMMUTATIVE),
                             bool(props & Props.NO_MASK),
                             bool(props & Props.SPLIT_SRC),
+                            bool(props & Props.SHUFFLE),
                             extra_struct_)
 
 
@@ -121,6 +124,7 @@ op('mul_high',   2, 'u32 s32', Props.COMMUTATIVE)
 op('mul_32x16',  2, 'u32 s32')
 op('mul_32_part', 2, 'u32 s32')
 op('mul_32',     2, 'u32 s32', Props.COMMUTATIVE, ['bool high'])
+op('mullh',      2, 'u32 s32', Props.COMMUTATIVE)
 op('macl',       3, 'u32 s32')
 op('mach',       3, 'u32 s32')
 op('sel',        3, 'u32 f32 s32 u1 s16 u16 f16', Props.NEGATE)
@@ -138,16 +142,19 @@ op('ror', 2, 'u32 u64 u16 s16 s32 s64', Props.CMOD)
 op('shl', 2, 'u32 u64 u16 s16 s32 s64', Props.CMOD | Props.NEGATE0)
 op('shr', 2, 'u32 u64 u16 s16 s32 s64', Props.CMOD | Props.NEGATE0)
 
-op('quad_swizzle', 1, 'u1 u32', 0, ['enum jay_quad_swizzle swizzle'])
+op('quad_broadcast', 1, 'u1 u16 u32', Props.SHUFFLE, ['unsigned index'])
+op('quad_left', 1, 'u1 u16 u32', Props.SHUFFLE)
+op('quad_right', 1, 'u1 u16 u32', Props.SHUFFLE)
+op('quad_swap', 1, 'u16 u32', Props.SHUFFLE, ['enum jay_quad_swap direction'])
 op('sync', 1, 'u32', Props.NO_DEST, ['enum tgl_sync_function op'])
 op('schedule_barrier', 0, None, Props.NO_DEST)
 op('check_tdr', 0, None, Props.NO_DEST)
 
-for n in ['brd', 'illegal', 'goto', 'join', 'if', 'else',
-          'endif', 'while', 'break', 'cont', 'call', 'calla', 'jmpi', 'ret',
-          'loop_once', 'halt_target', 'loop_once_halt']:
+for n in ['brd', 'illegal', 'goto', 'join', 'if', 'else', 'endif', 'while',
+          'break', 'cont', 'call', 'calla', 'jmpi', 'ret', 'loop_once']:
     op(n, 0, None, Props.NO_DEST)
 
+# Disables all lanes and jumps to the EOT unconditionally
 op('halt', 0, None, Props.NO_DEST, ['bool predicate_all'])
 
 # Sources: MsgDesc, ExMsgDesc, scalar or null, payload 0..n
@@ -185,7 +192,7 @@ op('lane_id_8', 0, 'u16', 0, ['unsigned base'])
 op('zip', 4, 'u32', Props.SPLIT_SRC)
 
 # Sample ID calculation
-op('extract_byte_per_8lanes', 2, 'u32', Props.SPLIT_SRC)
+op('extract_byte_per_8lanes', 2, 'u16', Props.SPLIT_SRC)
 op('shr_odd_subspans_by_4', 1, 'u16')
 op('and_u32_u16', 2, 'u32')
 op('and_sN', 2, 's16 s32', 0, ['unsigned n'])
@@ -225,33 +232,33 @@ op('extract_subspan_info', 2, 'u32',
 # from B2. This would traditionally be written r3 = 𝜙(r1, r2).
 #
 # Phis are not allowed to mix files.
-op('phi_src', 1, 'u1 u16 u32', Props.NO_DEST, ['uint32_t index'])
-op('phi_dst', 0, 'u1 u16 u32')
+op('phi_src', 1, 'u1 u8 u16 u32', Props.NO_DEST, ['uint32_t index'])
+op('phi_dst', 0, 'u1 u8 u16 u32')
 
 # Output from a unit test to prevent dead code elimination.
 op('unit_test', 1, 'u32', Props.NO_DEST)
 
 # Produces a unstable indeterminate value. Undef in LLVM parlance.
-op('undef', 0, 'u1 u16 u32')
+op('undef', 0, 'u1 u8 u16 u32')
 
 op('not', 1, 'u1 u16 u32 s16 s32', Props.CMOD)
 
 op('mov_imm64', 0, 'u64', 0, ['uint64_t imm'])
 
 # Indirect move. src0=data, src1=offset in bytes. Clobbers an address reg.
-op('shuffle', 2, 'u1 u8 u16 u32', Props.SPLIT_SRC)
+op('shuffle', 2, 'u1 u8 u16 u32', Props.SPLIT_SRC | Props.SHUFFLE)
 
 # Indirect move directly from the register file. src0=data vector. src1=offset
 # in bytes inside the register file (as an address register).
-op('mov_indirect', 2, 'u8 u16 u32', Props.SPLIT_SRC)
+op('mov_indirect', 2, 'u8 u16 u32', Props.SPLIT_SRC | Props.SHUFFLE)
 
 # Move indexed. src0=data (one GPR within one GRF), src1=a0 window (a0.0 or
 # a0.8) holding per-channel subregister byte offsets. The register base is
 # supplied as the src1 immediate at codegen.
-op('movi', 2, 'u32', Props.SPLIT_SRC)
+op('movi', 2, 'u32', Props.SPLIT_SRC | Props.SHUFFLE)
 
 # Shuffle with a constant lane index.
-op('broadcast_imm', 1, 'u1 u32', 0, ['unsigned lane'])
+op('broadcast_imm', 1, 'u1 u16 u32', Props.SHUFFLE, ['unsigned lane'])
 
 # Follows hardware source order: C B A.  Data is already packed u32 slots
 # by NIR, types are used when making the gen_inst.
@@ -263,14 +270,32 @@ op('dpas', 3, 'u32', Props.NO_MASK, [
 ])
 
 # Pack/unpack multiple sources to/from a single 32-bit def.
-op('slice_repack', 1, 'u32', Props.NO_MASK, [
+op('slice_repack', 1, 'u32', Props.NO_MASK | Props.SHUFFLE, [
    'uint8_t factor_log2',
    'bool unpack',
    'uint8_t index',
    ])
 
+
+# Shuffle up or down by a constant
+op('shuffle_up', 1, 'u16 u32', Props.SHUFFLE, ['unsigned k'])
+op('shuffle_down', 1, 'u16 u32', Props.SHUFFLE, ['unsigned k'])
+
+# Replicate individual lanes to stretch a UGPR vector into a GPR
+op('replicate', 1, 'u16 u32 u64')
+
+# Lowered half of a 64-bit replicate, since `mov.u64 r0, r2<1;2,0>` is invalid
+# since 64-bit sources must preserve the LSB channel bit location on Gfx12.5+.
+op('replicate_u64_half', 1, 'u32', 0, ['bool hi'])
+
+# Deinterleave by 2x a UGPR vector
+op('deinterleave', 1, 'u16 u32 u64', 0, ['bool hi'])
+
+# Interleave 2 UGPR vectors into a GPR.
+op('interleave', 2, 'u32', Props.SHUFFLE | Props.SPLIT_SRC)
+
 # Active lanes select source 0, inactive lanes select the constant value
-op('sel_active', 1, 'u32 u64', 0, ['uint64_t value'])
+op('sel_active', 1, 'u16 u32 u64', 0, ['uint64_t value'])
 
 # Compare the arguments and demote based on the result.
 op('demote', 2, 'u1 u16 u32 u64 s16 s32 s64 f16 f32 f64', Props.NEGATE | Props.NO_DEST)
@@ -281,11 +306,16 @@ op('is_helper', 0, 'u1 u32')
 # Swap two registers. Pseudo-instruction during RA.
 op('swap', 2, 'u32', Props.NO_DEST)
 
+# Unpack a 32-bit def into 2x 16-bit defs (unpack_32_2x16 in NIR)
+op('unpack', 1, 'u16')
+
+# Pack 2x 16-bit defs into a 32-bit def (pack_32_2x16_split in NIR)
+op('pack', 2, 'u32')
+
 OPCODES = _opcodes
 
 ENUMS: 'Mapping[str, tuple[str, list[str]]]' = {
-    'jay_quad_swizzle': ('JAY_QUAD_SWIZZLE', ['xxxx', 'yyyy', 'zzzz', 'wwww',
-                                              'xyxy', 'zwzw', 'xxzz', 'yyww']),
+    'jay_quad_swap': ('JAY_QUAD_SWAP', ['_', 'horizontal', 'vertical', 'diagonal']),
     'jay_rounding_mode': ('JAY', ['round', 'rne', 'ru', 'rd', 'rtz']),
     'jay_math': ('JAY_MATH', ['_', 'inv', 'log', 'exp', 'sqrt', 'rsq', 'sin', 'cos']),
     'gen_sfid': ('GEN_SFID', ['null', '1?', 'sampler', 'message_gateway',

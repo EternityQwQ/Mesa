@@ -62,8 +62,8 @@ struct jay_codegen {
    /* struct intel_shader_reloc */
    struct util_dynarray relocs;
 
-   /* Index of the final HALT instruction, or -1 if none has been emitted yet. */
-   int final_halt_offset;
+   /* Index of the EOT to terminate the thread early. */
+   int halt_target_offset;
 };
 
 static inline void
@@ -101,6 +101,8 @@ to_gen_reg_nr(jay_shader *s,
        * by the required amount.
        */
       simd_offs = 0;
+   } else if (I->op == JAY_OPCODE_QUAD_SWAP || I->op == JAY_OPCODE_INTERLEAVE) {
+      simd_offs = 0;
    }
 
    if (d.file == UGPR || (d.file == ACCUM && I->uniform)) {
@@ -111,10 +113,12 @@ to_gen_reg_nr(jay_shader *s,
          *nr = reg_w * jay_grf_per_gpr(s) / 2;
       }
 
+      bool vectorized = jay_num_regs(d) * 2 > MAX2(jay_type_size_B(type), 2);
+
       /* Handle SIMD split of vectorized uniform code. The mov case comes up
        * from the SEL_ACTIVE lowering for 64-bit code, CVT with lane IDs.
        */
-      if (jay_num_values(d) > jay_type_vector_length(type) &&
+      if (vectorized &&
           (I->uniform || I->op == JAY_OPCODE_MOV || I->op == JAY_OPCODE_CVT)) {
          unsigned simd_width = jay_simd_width_physical(s, I);
 
@@ -155,6 +159,10 @@ to_gen_reg_nr(jay_shader *s,
       }
 
       unsigned simd_offs_lanes = simd_offs * simd_width_instr;
+      if (I->op == JAY_OPCODE_BROADCAST_IMM && idx == 0) {
+         simd_offs_lanes = jay_broadcast_imm_lane(I);
+      }
+
       unsigned offs_in_subblock_lanes = simd_offs_lanes % simd_width_block;
       unsigned subblock_idx = simd_offs_lanes / simd_width_block;
 
@@ -235,8 +243,10 @@ to_gen_operand(jay_shader *s, const jay_inst *I, signed idx)
          R = d.file == UGPR ? gen_grf(nr, 0) : gen_accumulator(nr);
          R = gen_retype(gen_restride(R, 0, 1, 0), GEN_TYPE_UD);
 
+         bool vectorized = jay_num_regs(d) * 2 > MAX2(jay_type_size_B(type), 2);
+
          /* Handle 3-src restrictions and vectorized uniform code. */
-         if (is_dest || jay_num_values(d) > jay_type_vector_length(type)) {
+         if (is_dest || vectorized) {
             R = gen_restride(R, 2, 2, 1);
          }
 
@@ -255,20 +265,19 @@ to_gen_operand(jay_shader *s, const jay_inst *I, signed idx)
                  !jay_type_is_any_float(src0_type)) ||
                 (src0_type == JAY_TYPE_F16 &&
                  !jay_type_is_any_float(I->type))) {
-               assert(jay_num_values(d) == 1 && "must not vectorize HF<->Int");
+               assert(!vectorized && "must not vectorize HF<->Int");
                R = gen_restride(R, 4, 2, 2);
             }
 
             /* Packed floats have restrictions on mixed sizes.  Use <2>. */
             if (I->type == JAY_TYPE_F16 &&
                 jay_type_size_bits(src0_type) != 16) {
-               assert(jay_num_values(d) == 1 &&
-                      "must not vectorize mixed float");
+               assert(!vectorized && "must not vectorize mixed float");
                R = gen_restride(R, 4, 2, 2);
             }
 
             /* bf16 destination has stride restrictions */
-            if (I->type == JAY_TYPE_BF16 && jay_num_values(d) == 1) {
+            if (I->type == JAY_TYPE_BF16 && !vectorized) {
                R = gen_restride(R, 4, 2, 2);
             }
          }
@@ -323,31 +332,6 @@ jay_reg_offset_B(jay_shader *s, const jay_inst *I, signed idx)
    return nr * jay_grf_size_B(s) + offset_B;
 }
 
-static gen_operand
-quad_swizzle(const struct intel_device_info *devinfo,
-             gen_operand r,
-             const jay_inst *I)
-{
-   static const struct {
-      gen_region region;
-      unsigned element;
-   } map[] = {
-      [JAY_QUAD_SWIZZLE_XXXX] = { { 4, 4, 0 }, 0 },
-      [JAY_QUAD_SWIZZLE_YYYY] = { { 4, 4, 0 }, 1 },
-      [JAY_QUAD_SWIZZLE_ZZZZ] = { { 4, 4, 0 }, 2 },
-      [JAY_QUAD_SWIZZLE_WWWW] = { { 4, 4, 0 }, 3 },
-      [JAY_QUAD_SWIZZLE_XXZZ] = { { 2, 2, 0 }, 0 },
-      [JAY_QUAD_SWIZZLE_YYWW] = { { 2, 2, 0 }, 1 },
-      [JAY_QUAD_SWIZZLE_XYXY] = { { 0, 2, 1 }, 0 },
-      [JAY_QUAD_SWIZZLE_ZWZW] = { { 0, 2, 1 }, 2 },
-   };
-
-   enum jay_quad_swizzle swizzle = jay_quad_swizzle_swizzle(I);
-   assert(swizzle < ARRAY_SIZE(map));
-   r.region = map[swizzle].region;
-   return gen_element_offset(devinfo, r, map[swizzle].element);
-}
-
 #define OP(jay, hw, num) [JAY_OPCODE_##jay] = { GEN_OP_##hw, num }
 
 static const struct {
@@ -374,6 +358,7 @@ static const struct {
    OP(CMP, CMP, 2),
    OP(CSEL, CSEL, 3),
    OP(CVT, MOV, 1),
+   OP(DEINTERLEAVE, MOV, 1),
    OP(DESWIZZLE_EVEN, MOV, 1),
    OP(DESWIZZLE_ODD, MOV, 2),
    OP(DP4A_SS, DP4A, 3),
@@ -390,6 +375,7 @@ static const struct {
    OP(FRC, FRC, 1),
    OP(HALT, HALT, 0),
    OP(IF, IF, 0),
+   OP(INTERLEAVE, MOV, 2),
    OP(LANE_ID_8, MOV, 0),
    OP(LZD, LZD, 1),
    OP(MAC, MAC, 2),
@@ -405,13 +391,19 @@ static const struct {
    OP(MUL_32_PART, MUL, 2),
    OP(MUL_32X16, MUL, 2),
    OP(MUL, MUL, 2),
+   OP(MULLH, MULLH, 2),
    OP(NOT, NOT, 1),
    OP(NOP, NOP, 0),
    OP(OFFSET_PACKED_PIXEL_COORDS, ADD, 2),
    OP(COARSE_PIXEL_CORNERS, AND, 1),
    OP(OR, OR, 2),
-   OP(QUAD_SWIZZLE, MOV, 1),
+   OP(QUAD_BROADCAST, MOV, 1),
+   OP(QUAD_LEFT, MOV, 1),
+   OP(QUAD_RIGHT, MOV, 1),
+   OP(QUAD_SWAP, MOV, 1),
    OP(RELOC, MOV, 0),
+   OP(REPLICATE, MOV, 1),
+   OP(REPLICATE_U64_HALF, MOV, 1),
    OP(RNDD, RNDD, 1),
    OP(RNDE, RNDE, 1),
    OP(RNDZ, RNDZ, 1),
@@ -420,6 +412,8 @@ static const struct {
    OP(SEL, SEL, 2),
    OP(SEND, SEND, 0),
    OP(SHL, SHL, 2),
+   OP(SHUFFLE_UP, MOV, 1),
+   OP(SHUFFLE_DOWN, MOV, 1),
    OP(SHR_ODD_SUBSPANS_BY_4, SHR, 1),
    OP(SHR, SHR, 2),
    OP(MOV_INDIRECT, MOV, 0),
@@ -539,6 +533,52 @@ emit(struct jay_codegen *jc,
       gen->src[0] = gen_imm_uq(jay_mov_imm64_imm(I));
       break;
 
+   case JAY_OPCODE_SHUFFLE_UP:
+      gen->dst = gen_element_offset(jc->devinfo, gen->dst, jay_shuffle_up_k(I));
+      break;
+
+   case JAY_OPCODE_SHUFFLE_DOWN:
+      gen->src[0] =
+         gen_element_offset(jc->devinfo, gen->src[0], jay_shuffle_down_k(I));
+      break;
+
+   case JAY_OPCODE_DEINTERLEAVE:
+      gen->src[0] =
+         gen_element_offset(jc->devinfo, gen_restride(gen->src[0], 2, 1, 0),
+                            jay_deinterleave_hi(I));
+      break;
+
+   case JAY_OPCODE_REPLICATE_U64_HALF: {
+      bool hi = jay_replicate_u64_half_hi(I);
+      unsigned factor = (f->shader->dispatch_width * jay_num_values(I->dst)) /
+                        jay_num_values(I->src[0]);
+
+      unsigned dst_offs = hi;
+      unsigned src_offs = (2 * (gen->chan_offset / factor)) + hi;
+
+      gen->dst = gen_element_offset(jc->devinfo,
+                                    gen_restride(gen->dst, 0, 0, 2), dst_offs);
+      gen->src[0] =
+         gen_element_offset(jc->devinfo,
+                            gen_restride(gen->src[0], 2, factor, 0), src_offs);
+      break;
+   }
+
+   case JAY_OPCODE_REPLICATE: {
+      unsigned factor = (f->shader->dispatch_width * jay_num_values(I->dst)) /
+                        jay_num_values(I->src[0]);
+      gen->src[0] = gen_restride(gen->src[0], 1, factor, 0);
+      break;
+   }
+
+   case JAY_OPCODE_INTERLEAVE: {
+      gen->dst =
+         gen_element_offset(jc->devinfo, gen_restride(gen->dst, 0, 0, 2),
+                            I->simd_offs);
+      gen->chan_offset = 0; /* It's NoMask */
+      break;
+   }
+
    case JAY_OPCODE_RELOC: {
       util_dynarray_append(&jc->relocs,
                            ((struct intel_shader_reloc){
@@ -552,22 +592,47 @@ emit(struct jay_codegen *jc,
       break;
    }
 
-   case JAY_OPCODE_QUAD_SWIZZLE:
-      /* Quad swizzle can get split down to SIMD4 even on Xe2 where we don't
-       * have NibCtrl, but those cases use NoMask so it doesn't matter.
-       */
-      if (gen->chan_offset % 8) {
-         assert(gen->no_mask);
-         gen->chan_offset = 0;
+   case JAY_OPCODE_QUAD_BROADCAST:
+      gen->src[0] =
+         gen_element_offset(jc->devinfo, gen_restride(gen->src[0], 4, 4, 0),
+                            jay_quad_broadcast_index(I));
+      break;
+
+   case JAY_OPCODE_QUAD_LEFT:
+   case JAY_OPCODE_QUAD_RIGHT:
+      gen->src[0] =
+         gen_element_offset(jc->devinfo, gen_restride(gen->src[0], 2, 2, 0),
+                            I->op == JAY_OPCODE_QUAD_RIGHT);
+      break;
+
+   case JAY_OPCODE_QUAD_SWAP:
+      if (jay_quad_swap_direction(I) == JAY_QUAD_SWAP_HORIZONTAL) {
+         /* Horizontal swaps can be done in 2 instructions */
+         gen->dst.region.hstride = 2;
+         gen->src[0] = gen_restride(gen->src[0], 2, 1, 0);
+
+         if (I->simd_offs == 0) {
+            /* tmp.XZ <- src.YW */
+            gen->src[0] = gen_element_offset(jc->devinfo, gen->src[0], 1);
+         } else {
+            /* tmp.YW <- src.XZ */
+            gen->dst = gen_element_offset(jc->devinfo, gen->dst, 1);
+         }
+      } else {
+         /* Vertical and diagonal swaps take 4 instructions */
+         gen->dst = gen_element_offset(jc->devinfo, gen->dst, I->simd_offs);
+         gen->dst.region.hstride = 4;
+         gen->src[0] =
+            gen_element_offset(jc->devinfo, gen_restride(gen->src[0], 16, 4, 4),
+                               I->simd_offs ^ jay_quad_swap_direction(I));
       }
 
-      gen->src[0] = quad_swizzle(jc->devinfo, gen->src[0], I);
+      /* It's all NoMask anyway */
+      gen->chan_offset = 0;
       break;
 
    case JAY_OPCODE_BROADCAST_IMM: {
       if (gen->src[0].file != GEN_IMM) {
-         gen->src[0] = gen_element_offset(jc->devinfo, gen->src[0],
-                                          jay_broadcast_imm_lane(I));
          gen->src[0] = gen_restride(gen->src[0], 0, 1, 0);
       }
       break;
@@ -638,11 +703,15 @@ emit(struct jay_codegen *jc,
       gen->exec_size *= 2;
       gen->chan_offset = 0;
       gen->dst = gen_retype(gen->dst, GEN_TYPE_UW);
-      gen->src[0] = gen_retype(gen->src[0], GEN_TYPE_UW);
-      gen->src[1] =
-         jay_is_imm(I->src[1]) ?
-            gen_imm_uv(0x11100100) :
+      if (jay_is_imm(I->src[1])) {
+         gen->src[0] = gen_retype(gen->src[0], GEN_TYPE_UW);
+         gen->src[1] = gen_imm_uv(0x11100100);
+      } else {
+         gen_operand new_src1 = gen_retype(gen->src[0], GEN_TYPE_UW);
+         gen->src[0] =
             gen_restride(gen_retype(gen->src[1], GEN_TYPE_UW), 0, 8, 1);
+         gen->src[1] = new_src1;
+      }
       break;
 
    case JAY_OPCODE_COARSE_PIXEL_CORNERS:
@@ -673,6 +742,7 @@ emit(struct jay_codegen *jc,
 
    case JAY_OPCODE_MACL:
    case JAY_OPCODE_MACH:
+      assert(jc->devinfo->ver < 35);
       gen->acc_wr_control = jc->devinfo->ver < 20;
       break;
 
@@ -692,9 +762,11 @@ emit(struct jay_codegen *jc,
       gen->src[0].indirect = true;
       gen->src[0].addr_imm = 0;
 
-      if (jay_num_values(I->src[1]) > 1) {
+      if (jay_num_regs(I->src[1]) * 2 > MAX2(jay_type_size_B(I->type), 2)) {
          gen->src[0].region.vstride = GEN_VSTRIDE_ONE_DIMENSIONAL;
-      } else if (jay_num_values(I->src[0]) > 1 && I->src[0].file == GPR) {
+      } else if (jay_num_regs(I->src[0]) * 2 >
+                    MAX2(jay_type_size_B(I->type), 2) &&
+                 I->src[0].file == GPR) {
          gen->src[0] =
             gen_restride(gen->src[0], 32 / jay_type_size_bits(I->type), 1, 0);
       } else {
@@ -728,19 +800,6 @@ emit(struct jay_codegen *jc,
          gen->pred_control =
             jc->devinfo->ver >= 20 ? GEN_PREDICATE_XE2_ALL : GEN_PREDICATE_ALLV;
       }
-      break;
-
-   case JAY_OPCODE_HALT_TARGET:
-      /* HALT temporarily disables channels, and the same instruction is used
-       * to re-enable them: once all channels are disabled, then they are
-       * re-enabled again immediately.
-       *
-       * So put a HALT right before the "epilogue" of the shader to make sure
-       * all channels get HALTed, so that this last HALT will re-enable them
-       * again.
-       */
-      jc->final_halt_offset = jc->num_insts - 1;
-      gen->opcode = GEN_OP_HALT;
       break;
 
    case JAY_OPCODE_DPAS: {
@@ -835,7 +894,11 @@ jay_to_binary(jay_shader *s,
                if (type_size_B < 4) {
                   unsigned index_B = jay_cvt_index(I) * type_size_B;
                   I->src[0].reg += index_B / 2;
-                  I->src[0].size = JAY_SIZE_16;
+
+                  if (jay_num_values(I->src[0]) == 2) {
+                     I->src[0].num_values_m1 = 0;
+                  }
+
                   jay_set_cvt_index(I, index_B & 1);
                }
             }
@@ -853,7 +916,7 @@ jay_to_binary(jay_shader *s,
       .insts = rzalloc_array(mem_ctx, gen_inst, total_gen_insts),
       .insts_cap = total_gen_insts,
       .output = rzalloc_size(bin, output_capacity),
-      .final_halt_offset = -1,
+      .halt_target_offset = -1,
    };
    util_dynarray_init(&jc.loop_stack, mem_ctx);
    util_dynarray_init(&jc.relocs, bin);
@@ -867,6 +930,10 @@ jay_to_binary(jay_shader *s,
             util_dynarray_append(&jc.loop_stack, jc.num_insts);
          }
 
+         if (block->eot_halt_target) {
+            jc.halt_target_offset = jc.num_insts;
+         }
+
          jay_foreach_inst_in_block(block, I) {
             // jay_print_inst(stderr, f, (jay_inst *) I);
 
@@ -878,21 +945,38 @@ jay_to_binary(jay_shader *s,
 
    assert(util_dynarray_num_elements(&jc.loop_stack, int) == 0);
 
-   /* TODO: Check if jay still needs this normalization. */
    for (int i = 0; i < jc.num_insts; i++) {
       gen_inst *gen = &jc.insts[i];
 
+      /* TODO: Check if jay still needs this normalization. */
       if (gen->dst.region.hstride == 0)
          gen->dst.region.hstride = 1;
 
+      /* TODO: Check if jay still needs this normalization. */
       if ((gen->src[2].file == GEN_GRF || gen->src[2].file == GEN_ARF) &&
           gen->src[2].region.hstride == 0 &&
           gen->src[2].region.width == 1 &&
           gen->src[2].region.vstride == 1)
          gen->src[2] = gen_restride(gen->src[2], 8, 8, 1);
+
+      /* Once all lanes are demoted, HALT jumps to the EOT block. The UIP
+       * points there too, so whichever target the HW takes, the thread ends
+       * at the EOT. Which lanes are enabled in that block afterwards is not
+       * known, so don't rely on the lane masking there.
+       *
+       * Pointing the UIP past the end of the program instead should keep
+       * every lane disabled in that block, making the masking predictable.
+       * In testing that hangs unless a dummy EOT is placed at the UIP
+       * target, which costs an extra instruction, so we do not do it for now.
+       */
+      if (gen->opcode == GEN_OP_HALT) {
+         assert(jc.halt_target_offset != -1);
+         gen->src[0] = gen_imm_d((jc.halt_target_offset - i) * 16);
+         gen->src[1] = gen->src[0];
+      }
    }
 
-   gen_finish_structured_cf(jc.insts, jc.num_insts, jc.final_halt_offset);
+   gen_finish_structured_cf(jc.insts, jc.num_insts, -1);
 
    const unsigned num_relocs =
       util_dynarray_num_elements(&jc.relocs, struct intel_shader_reloc);

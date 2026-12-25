@@ -53,6 +53,7 @@
 #include "blorp/blorp.h"
 #include "compiler/brw/brw_compiler.h"
 #include "compiler/brw/brw_rt.h"
+#include "common/intel_common.h"
 #include "ds/intel_driver_ds.h"
 #include "dev/virtio/intel_virtio.h"
 #include "shaders/libintel_shaders.h"
@@ -116,6 +117,7 @@
 #include "vk_meta.h"
 
 #include "anv_drirc.h"
+#include "anv_gfx_hw_state.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -565,9 +567,9 @@ struct anv_address {
 #define ANV_NULL_ADDRESS ((struct anv_address) { 0 })
 
 static inline struct anv_address
-anv_address_from_u64(uint64_t addr_u64)
+anv_address_from_u64(const struct intel_device_info *devinfo, uint64_t addr_u64)
 {
-   assert(addr_u64 == intel_canonical_address(addr_u64));
+   assert(addr_u64 == intel_canonical_address(devinfo, addr_u64));
    return (struct anv_address) {
       .bo = NULL,
       .offset = addr_u64,
@@ -603,17 +605,20 @@ anv_address_is_null(struct anv_address addr)
 }
 
 static inline uint64_t
-anv_address_physical(struct anv_address addr)
+anv_address_physical(const struct intel_device_info *devinfo,
+                     struct anv_address addr)
 {
    uint64_t address = (addr.bo ? addr.bo->offset : 0ull) + addr.offset;
-   return intel_canonical_address(address);
+   return intel_canonical_address(devinfo, address);
 }
 
 static inline bool
-anv_address_equals(struct anv_address addr1,
+anv_address_equals(const struct intel_device_info *devinfo,
+                   struct anv_address addr1,
                    struct anv_address addr2)
 {
-   return anv_address_physical(addr1) == anv_address_physical(addr2);
+   return anv_address_physical(devinfo, addr1) ==
+          anv_address_physical(devinfo, addr2);
 }
 
 static inline struct u_trace_address
@@ -633,16 +638,18 @@ anv_address_add(struct anv_address addr, uint64_t offset)
 }
 
 static inline struct anv_address
-anv_address_align_down(struct anv_address addr, uint64_t alignment)
+anv_address_align_down(const struct intel_device_info *devinfo,
+                       struct anv_address addr, uint64_t alignment)
 {
-   addr.offset -= (int64_t)(anv_address_physical(addr) & (alignment - 1));
+   addr.offset -= (int64_t)(anv_address_physical(devinfo, addr) & (alignment - 1));
    return addr;
 }
 
 static inline struct anv_address
-anv_address_align(struct anv_address addr, uint64_t alignment)
+anv_address_align(const struct intel_device_info *devinfo,
+                  struct anv_address addr, uint64_t alignment)
 {
-   addr.offset += (int64_t)(-anv_address_physical(addr) & (alignment - 1));
+   addr.offset += (int64_t)(-anv_address_physical(devinfo, addr) & (alignment - 1));
    return addr;
 }
 
@@ -1454,6 +1461,7 @@ struct anv_queue_family {
    uint32_t       queueCount;
 
    enum intel_engine_class engine_class;
+   VkVideoCodecOperationFlagsKHR video_codec_ops;
    bool supports_perf;
 };
 
@@ -1526,6 +1534,9 @@ struct anv_physical_device {
 
     /** True if HuC firmware is loaded and authenticated. */
     bool                                        has_huc;
+
+    /** Video codec operations supported by at least one queue family. */
+    VkVideoCodecOperationFlagsKHR               video_codec_ops;
 
     /** Whether KMD has the ability to create VM objects */
     bool                                        has_vm_control;
@@ -1784,6 +1795,18 @@ struct anv_physical_device {
     VkResult                                    drirc_status;
 };
 
+static inline uint32_t
+anv_cs_over_dispatch(const struct anv_physical_device *pdevice,
+                     bool uses_systolic,
+                     bool ray_queries)
+{
+   if (uses_systolic)
+      return pdevice->drirc.perf.cs_systolic_overdispatch;
+   if (ray_queries)
+      return pdevice->drirc.perf.cs_ray_query_overdispatch;
+   return pdevice->drirc.perf.cs_overdispatch;
+}
+
 static inline const struct anv_va_range *
 anv_physical_device_get_bindless_surface_state_pool_va(const struct anv_physical_device *pdevice)
 {
@@ -1888,6 +1911,8 @@ enum anv_debug {
    ANV_DEBUG_EXPERIMENTAL               = BITFIELD_BIT(11),
    ANV_DEBUG_DGC_DUMP                   = BITFIELD_BIT(12),
    ANV_DEBUG_SKIP_DISK_CACHE            = BITFIELD_BIT(13),
+   ANV_DEBUG_GFX_DIRTY                  = BITFIELD_BIT(14),
+   ANV_DEBUG_GFX_HW_STATE_DIRTY         = BITFIELD_BIT(15),
 };
 
 extern enum anv_debug anv_debug;
@@ -1963,8 +1988,6 @@ struct anv_queue {
 struct nir_xfb_info;
 struct anv_push_descriptor_info;
 
-extern const struct vk_pipeline_cache_object_ops *const anv_cache_import_ops[2];
-
 struct anv_shader_internal *
 anv_device_search_for_kernel(struct anv_device *device,
                              struct vk_pipeline_cache *cache,
@@ -1996,85 +2019,6 @@ anv_device_upload_nir(struct anv_device *device,
 
 nir_shader *
 anv_ensure_fp64_shader(struct anv_device *device);
-
-/**
- * This enum tracks the various HW instructions that hold graphics state
- * needing to be reprogrammed. Some instructions are grouped together as they
- * pretty much need to be emitted together (like 3DSTATE_URB_*).
- *
- * Not all bits apply to all platforms. We build a dirty state based on
- * enabled extensions & generation on anv_device.
- */
-enum anv_gfx_state_bits {
-   /* Pipeline states */
-   ANV_GFX_STATE_URB, /* All legacy stages, including mesh */
-   ANV_GFX_STATE_VF_STATISTICS,
-   ANV_GFX_STATE_VF_SGVS,
-   ANV_GFX_STATE_VF_SGVS_2,
-   ANV_GFX_STATE_VF_SGVS_VI, /* 3DSTATE_VERTEX_ELEMENTS for sgvs elements */
-   ANV_GFX_STATE_VF_SGVS_INSTANCING, /* 3DSTATE_VF_INSTANCING for sgvs elements */
-   ANV_GFX_STATE_VF_COMPONENT_PACKING,
-   ANV_GFX_STATE_PRIMITIVE_REPLICATION,
-   ANV_GFX_STATE_SBE,
-   ANV_GFX_STATE_SBE_SWIZ,
-   ANV_GFX_STATE_SO_DECL_LIST,
-   ANV_GFX_STATE_VS,
-   ANV_GFX_STATE_HS,
-   ANV_GFX_STATE_DS,
-   ANV_GFX_STATE_GS,
-   ANV_GFX_STATE_PS,
-   ANV_GFX_STATE_SBE_MESH,
-   ANV_GFX_STATE_CLIP_MESH,
-   ANV_GFX_STATE_MESH_CONTROL,
-   ANV_GFX_STATE_MESH_SHADER,
-   ANV_GFX_STATE_MESH_DISTRIB,
-   ANV_GFX_STATE_TASK_CONTROL,
-   ANV_GFX_STATE_TASK_SHADER,
-   ANV_GFX_STATE_TASK_REDISTRIB,
-   /* Dynamic states */
-   ANV_GFX_STATE_BLEND_STATE,
-   ANV_GFX_STATE_CLIP,
-   ANV_GFX_STATE_CC_STATE,
-   ANV_GFX_STATE_CPS,
-   ANV_GFX_STATE_DEPTH_BOUNDS,
-   ANV_GFX_STATE_INDEX_BUFFER,
-   ANV_GFX_STATE_LINE_STIPPLE,
-   ANV_GFX_STATE_MULTISAMPLE,
-   ANV_GFX_STATE_PS_BLEND,
-   ANV_GFX_STATE_RASTER,
-   ANV_GFX_STATE_SAMPLE_MASK,
-   ANV_GFX_STATE_SAMPLE_PATTERN,
-   ANV_GFX_STATE_SCISSOR,
-   ANV_GFX_STATE_SF,
-   ANV_GFX_STATE_STREAMOUT,
-   ANV_GFX_STATE_TE,
-   ANV_GFX_STATE_VERTEX_INPUT,
-   ANV_GFX_STATE_VF,
-   ANV_GFX_STATE_VF_TOPOLOGY,
-   ANV_GFX_STATE_VFG,
-   ANV_GFX_STATE_VIEWPORT_CC,
-   ANV_GFX_STATE_VIEWPORT_SF_CLIP,
-   ANV_GFX_STATE_WM,
-   ANV_GFX_STATE_WM_DEPTH_STENCIL,
-   ANV_GFX_STATE_PS_EXTRA,
-
-   ANV_GFX_STATE_PMA_FIX, /* Fake state to implement workaround */
-   ANV_GFX_STATE_WA_18019816803, /* Fake state to implement workaround */
-   ANV_GFX_STATE_WA_14018283232, /* Fake state to implement workaround */
-   ANV_GFX_STATE_WA_18038825448, /* Fake state to implement workaround */
-   ANV_GFX_STATE_WA_14024997852, /* Fake state to implement workaround */
-   ANV_GFX_STATE_WA_18019110168, /* Fake state to implement workaround */
-   ANV_GFX_STATE_TBIMR_TILE_PASS_INFO,
-   ANV_GFX_STATE_FS_CONFIG,
-   ANV_GFX_STATE_FS_COLOR_MAP,
-   ANV_GFX_STATE_FS_COLOR_OFFSET,
-   ANV_GFX_STATE_TESS_CONFIG,
-   ANV_GFX_STATE_MESH_PROVOKING_VERTEX,
-
-   ANV_GFX_STATE_MAX,
-};
-
-const char *anv_gfx_state_bit_to_str(enum anv_gfx_state_bits state);
 
 enum anv_coarse_pixel_state {
    ANV_COARSE_PIXEL_STATE_UNKNOWN,
@@ -2695,12 +2639,7 @@ struct anv_device {
 
     /** Memory pool for batch buffers */
     struct anv_bo_pool                          batch_bo_pool;
-    /** Memory pool for utrace timestamp buffers */
-    struct anv_bo_pool                          utrace_bo_pool;
-    /**
-     * Size of the timestamp captured for utrace.
-     */
-    uint32_t                                     utrace_timestamp_size;
+
     /** Memory pool for BVH build buffers */
     struct anv_bo_pool                          bvh_bo_pool;
 
@@ -2757,6 +2696,16 @@ struct anv_device {
        struct blorp_context                     context;
        struct anv_state                         dynamic_states[BLORP_DYNAMIC_STATE_COUNT];
     }                                           blorp;
+
+    struct {
+       /** Memory pool for utrace timestamp buffers */
+       struct anv_bo_pool                       bo_pool;
+       /**
+        * Size of the timestamp captured for utrace.
+        */
+       uint32_t                                 timestamp_size;
+       struct blorp_context                     blorp_context;
+    }                                           utrace;
 
     struct anv_state                            border_colors;
 
@@ -3307,6 +3256,7 @@ struct anv_batch_bo {
 };
 
 struct anv_batch {
+   const struct intel_device_info *             devinfo;
    const VkAllocationCallbacks *                alloc;
 
    /**
@@ -3396,13 +3346,14 @@ static inline uint64_t
 _anv_combine_address(struct anv_batch *batch, void *location,
                      const struct anv_address address, uint32_t delta)
 {
+   assert(batch);
+
    if (address.bo == NULL)
       return address.offset + delta;
 
-   if (batch)
-      anv_reloc_list_add_bo(batch->relocs, address.bo);
+   anv_reloc_list_add_bo(batch->relocs, address.bo);
 
-   return anv_address_physical(anv_address_add(address, delta));
+   return anv_address_physical(batch->devinfo, anv_address_add(address, delta));
 }
 
 #define __gen_address_type struct anv_address
@@ -3687,7 +3638,7 @@ struct anv_descriptor_set_binding_layout {
    uint32_t descriptor_surface_offset;
 
    /* Offset into the descriptor buffer where the sampler descriptor lives */
-   uint16_t descriptor_sampler_offset;
+   uint32_t descriptor_sampler_offset;
 
    /* Pre computed surface stride (with multiplane descriptor, the descriptor
     * includes all the planes)
@@ -4284,6 +4235,12 @@ enum anv_query_bits {
    ANV_PIPE_RENDER_TARGET_CACHE_FLUSH_BIT | \
    ANV_PIPE_TILE_CACHE_FLUSH_BIT)
 
+#define ANV_PIPE_BARRIER_INVALIDATE_BITS ( \
+   ANV_PIPE_STATE_CACHE_INVALIDATE_BIT | \
+   ANV_PIPE_CONSTANT_CACHE_INVALIDATE_BIT | \
+   ANV_PIPE_VF_CACHE_INVALIDATE_BIT | \
+   ANV_PIPE_TEXTURE_CACHE_INVALIDATE_BIT)
+
 #define ANV_PIPE_L1_L2_BARRIER_FLUSH_BITS ( \
    ANV_PIPE_DEPTH_CACHE_FLUSH_BIT | \
    ANV_PIPE_HDC_PIPELINE_FLUSH_BIT | \
@@ -4458,10 +4415,11 @@ anv_merge_vb_cache_range(struct anv_vb_cache_range *dirty,
 
 /* Check whether we need to apply the Gfx8-9 vertex buffer workaround*/
 static inline bool
-anv_gfx8_9_vb_cache_range_needs_workaround(struct anv_vb_cache_range *bound,
+anv_gfx8_9_vb_cache_range_needs_workaround(const struct intel_device_info *devinfo,
+                                           struct anv_vb_cache_range *bound,
                                            struct anv_vb_cache_range *dirty,
                                            struct anv_address vb_address,
-                                           uint32_t vb_size)
+                                           uint64_t vb_size)
 {
    if (vb_size == 0) {
       bound->start = 0;
@@ -4469,7 +4427,8 @@ anv_gfx8_9_vb_cache_range_needs_workaround(struct anv_vb_cache_range *bound,
       return false;
    }
 
-   bound->start = intel_48b_address(anv_address_physical(vb_address));
+   bound->start = intel_uncanonical_address(devinfo,
+                                            anv_address_physical(devinfo, vb_address));
    bound->end = bound->start + vb_size;
    assert(bound->end > bound->start); /* No overflow */
 
@@ -4644,7 +4603,9 @@ struct anv_cmd_graphics_state {
 
 
    anv_cmd_dirty_mask_t dirty;
+   anv_cmd_dirty_mask_t emitted;
    uint32_t vb_dirty;
+   uint32_t vb_emitted;
 
    struct anv_vb_cache_range ib_bound_range;
    struct anv_vb_cache_range ib_dirty_range;
@@ -4732,6 +4693,8 @@ struct anv_cmd_compute_state {
    bool pipeline_dirty;
 
    uint32_t scratch_size;
+   uint32_t over_dispatch;
+   bool cfe_state_emitted;
 
    uint8_t pixel_async_compute_thread_limit;
    uint8_t z_pass_async_compute_thread_limit;
@@ -4826,7 +4789,13 @@ struct anv_cmd_state {
     * push constants data.
     */
    bool                                         deferred_constant_cache_inval;
-   unsigned                                     deferred_constant_cache_stage;
+   /**
+    * Source stages and flushes of the barriers whose constant cache
+    * invalidation got deferred. The deferred invalidation has to repeat
+    * those flushes, otherwise it can run before they've landed.
+    */
+   VkPipelineStageFlags2                        deferred_constant_cache_src_stages;
+   enum anv_pipe_bits                           deferred_constant_cache_flush_bits;
 
    /**
     * Whether the last programmed STATE_BASE_ADDRESS references
@@ -4868,7 +4837,7 @@ struct anv_cmd_state {
 
    /**
     * Tracks whether MI commands accessing indirect data need to emit a CS
-    * stall before being executed (Gfx20+ only).
+    * stall before being executed.
     *
     * We can skip the CS_STALL if the indirect data is not loaded from MI
     * commands but instead using EXECUTE_INDIRECT_(DRAW|DISPATCH).
@@ -4879,6 +4848,18 @@ struct anv_cmd_state {
     * CS_STALL.
     */
    bool                                         mi_indirect_data_needs_cs_stall;
+
+   /**
+    * Tracks whether MI commands accessing conditional rendering data need to
+    * emit a CS stall before being executed.
+    */
+   bool                                         conditional_rendering_needs_cs_stall;
+
+   /**
+    * Tracks whether MI commands accessing transform feedback counters need to
+    * emit a CS stall before being executed.
+    */
+   bool                                         xfb_read_needs_cs_stall;
 
    /** Tracks whether 3DSTATE_BINDING_TABLE_POINTERS_* instructions need
     * emissions
@@ -4929,6 +4910,11 @@ struct anv_cmd_state {
     * to genX(cmd_buffer_update_color_aux_op).
     */
    enum anv_color_aux_op_class                  color_aux_op;
+
+   /**
+    * Whether RHWO optimization is set (on or off for Wa_1508744258 and Wa_14024015672).
+    */
+   bool                                         rhwo_optimization_set;
 
    /**
     * Whether RHWO optimization is enabled (Wa_1508744258 and Wa_14024015672).
@@ -5237,6 +5223,8 @@ anv_cmd_buffer_ensure_valid_binding_mode(struct anv_cmd_buffer *cmd_buffer)
       ANV_SHADER_BINDING_MODE_HEAP :
       cmd_buffer->device->vk.enabled_extensions.EXT_descriptor_buffer ?
       ANV_SHADER_BINDING_MODE_BUFFER :
+      cmd_buffer->device->physical->indirect_descriptors ?
+      ANV_SHADER_BINDING_MODE_LEGACY_INDIRECT :
       ANV_SHADER_BINDING_MODE_LEGACY;
 }
 
@@ -5605,6 +5593,37 @@ anv_shader_internal_unref(struct anv_device *device, struct anv_shader_internal 
    vk_pipeline_cache_object_unref(&device->vk, &shader->base);
 }
 
+/** Allocate push constant data for a simple shader */
+static inline struct anv_state
+anv_simple_shader_alloc_push(struct anv_simple_shader *state, uint32_t size)
+{
+   struct anv_state s;
+
+   if (state->kernel->stage == MESA_SHADER_FRAGMENT) {
+      s = anv_state_stream_alloc(state->dynamic_state_stream,
+                                 size, ANV_UBO_ALIGNMENT);
+   } else {
+      s = anv_state_stream_alloc(state->dynamic_state_stream,
+                                 align(size, 64), 64);
+   }
+
+   if (s.map == NULL)
+      anv_batch_set_error(state->batch, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+   return s;
+}
+
+/** Get the address of allocated push constant data by
+ *  anv_simple_shader_alloc_push()
+ */
+static inline struct anv_address
+anv_simple_shader_push_state_address(struct anv_simple_shader *state,
+                                     struct anv_state push_state)
+{
+   return anv_state_pool_state_address(
+      anv_device_get_dynamic_state_pool(state->device), push_state);
+}
+
 static inline uint64_t
 anv_shader_get_pointer(const struct anv_device *device,
                        const struct anv_shader_alloc *shader_alloc)
@@ -5612,6 +5631,30 @@ anv_shader_get_pointer(const struct anv_device *device,
    return device->physical->uses_efficient_64bit ?
       (device->physical->va.shader_heap.addr + shader_alloc->offset) :
       shader_alloc->offset;
+}
+
+static inline uint64_t
+anv_rt_pack_ksp64(const struct anv_device *device, struct anv_shader_alloc kernel,
+                  const struct intel_shader_info *info)
+{
+   assert(device->physical->uses_efficient_64bit);
+   return brw_rt_pack_ksp64(anv_shader_get_pointer(device, &kernel),
+                           info->bs.simd_size,
+                           intel_register_blocks(device->info, info->grf_used));
+}
+
+static inline void
+anv_rt_apply_ksp64_handler(const struct anv_device *device, void *globals)
+{
+   if (!device->physical->uses_efficient_64bit)
+      return;
+
+   const struct anv_shader_internal *handler = device->rt_trivial_return;
+   uint64_t ksp =
+      anv_rt_pack_ksp64(device, handler->kernel, &handler->bin->info);
+
+   /* CallStackHandler occupies DW2:3 in RT_DISPATCH_GLOBALS in both modes. */
+   memcpy((uint32_t *)globals + 2, &ksp, sizeof(ksp));
 }
 
 void anv_shader_init_uuid(struct anv_physical_device *device);
@@ -5660,6 +5703,14 @@ anv_cmd_graphic_state_update_has_uint_rt(struct anv_cmd_graphics_state *state)
          break;
       }
    }
+}
+
+static inline const struct intel_shader_info *
+get_gfx_vs_info(const struct anv_cmd_graphics_state *gfx)
+{
+   if (anv_gfx_has_stage(gfx, MESA_SHADER_VERTEX))
+      return &gfx->shaders[MESA_SHADER_VERTEX]->bin->info;
+   return NULL;
 }
 
 static inline const struct intel_shader_info *
@@ -6344,7 +6395,7 @@ anv_address_allows_aux_map(const struct anv_device *device,
     * into on the BO, but we don't have that information here. As a heuristic,
     * rely on the BO offset instead.
     */
-   if (anv_address_physical(addr) %
+   if (anv_address_physical(device->info, addr) %
        intel_aux_map_get_alignment(device->aux_map_ctx) != 0)
       return false;
 
@@ -6517,18 +6568,10 @@ anv_cmd_buffer_update_addr(struct anv_cmd_buffer *cmd_buffer,
                            VkDeviceSize dataSize,
                            const void* pData);
 void
-anv_cmd_write_buffer_cp(VkCommandBuffer cmd_buffer,
-                        VkDeviceAddress dstAddr,
-                        void *data,
-                        uint32_t size);
-void
 anv_cmd_dispatch_unaligned(VkCommandBuffer cmd_buffer,
                            uint32_t invocations_x,
                            uint32_t invocations_y,
                            uint32_t invocations_z);
-
-void
-anv_cmd_flush_buffer_write_cp(VkCommandBuffer cmd_buffer);
 
 VkResult
 anv_cmd_buffer_ensure_rcs_companion(struct anv_cmd_buffer *cmd_buffer);
@@ -7001,6 +7044,22 @@ void anv_cmd_buffer_dump_commands(struct anv_cmd_buffer *cmd_buffer,
                                   uint64_t preprocess_cmd_addr,
                                   uint32_t n_dwords);
 
+#define ANV_VIDEO_DECODE_OPS (VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR | \
+                              VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR | \
+                              VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR | \
+                              VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR)
+#define ANV_VIDEO_ENCODE_OPS (VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR | \
+                              VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR | \
+                              VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR)
+
+/* Video encode codec operations that support intra refresh. */
+static inline VkVideoCodecOperationFlagsKHR
+anv_video_encode_intra_refresh_ops(const struct anv_physical_device *pdevice)
+{
+   return pdevice->info.ver >= 12 ?
+          pdevice->video_codec_ops & ANV_VIDEO_ENCODE_OPS : 0;
+}
+
 struct anv_vid_mem {
    struct anv_device_memory *mem;
    VkDeviceSize       offset;
@@ -7439,14 +7498,53 @@ anv_cmd_buffer_descriptor_buffer_debug(struct anv_cmd_buffer *cmd_buffer,
                                        VkPipelineStageFlags2 stages,
                                        const char* reason);
 
+void
+anv_cmd_buffer_gfx_debug(struct anv_cmd_buffer *cmd_buffer,
+                         anv_cmd_dirty_mask_t flags,
+                         const char* reason);
+
+void
+anv_gfx_hw_state_emit_debug(const struct anv_gfx_dynamic_state *hw_state);
+
+void
+anv_gfx_hw_state_pack_dirty_debug(const struct anv_gfx_dynamic_state *hw_state,
+                                  enum anv_gfx_state_bits state,
+                                  const char* reason);
+
 static inline void
 anv_cmd_buffer_dirty_descriptors(struct anv_cmd_buffer* cmd_buffer,
                                  VkPipelineStageFlags2 stages,
                                  const char* reason)
 {
    cmd_buffer->state.descriptors_dirty |= stages;
+#ifndef NDEBUG
    if (ANV_DEBUG(DESCRIPTOR_DIRTY))
       anv_cmd_buffer_descriptor_buffer_debug(cmd_buffer, stages, reason);
+#endif
+}
+
+static inline void
+anv_cmd_buffer_dirty_gfx(struct anv_cmd_buffer* cmd_buffer,
+                         anv_cmd_dirty_mask_t flags,
+                         const char* reason)
+{
+   cmd_buffer->state.gfx.dirty |= flags;
+#ifndef NDEBUG
+   if (ANV_DEBUG(GFX_DIRTY))
+      anv_cmd_buffer_gfx_debug(cmd_buffer, flags, reason);
+#endif
+}
+
+static inline void
+anv_gfx_hw_state_pack_dirty(struct anv_gfx_dynamic_state *hw_state,
+                            enum anv_gfx_state_bits state,
+                            const char* reason)
+{
+   BITSET_SET(hw_state->pack_dirty, state);
+#ifndef NDEBUG
+   if (ANV_DEBUG(GFX_HW_STATE_DIRTY))
+      anv_gfx_hw_state_pack_dirty_debug(hw_state, state, reason);
+#endif
 }
 
 static inline void
@@ -7463,11 +7561,13 @@ anv_add_pending_pipe_bits(struct anv_cmd_buffer* cmd_buffer,
       if (cmd_buffer->batch.pc_reasons_count < ARRAY_SIZE(cmd_buffer->batch.pc_reasons))
          cmd_buffer->batch.pc_reasons[cmd_buffer->batch.pc_reasons_count++] = reason;
    }
+#ifndef NDEBUG
    if (INTEL_DEBUG(DEBUG_PIPE_CONTROL)) {
       anv_cmd_buffer_pending_pipe_debug(cmd_buffer,
                                         src_stages, dst_stages, bits,
                                         reason);
    }
+#endif
 }
 
 struct anv_performance_configuration_intel {
@@ -7808,14 +7908,16 @@ vk_device_memory_report_emit( \
    (_state).alloc_size == 0 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS, \
    /* is_alloc */ true, /* is_import */ false, \
    (_state).alloc_size == 0 ? 0 : \
-   anv_address_physical(anv_state_pool_state_address((_pool), (_state))), \
+   anv_address_physical((_pool)->block_pool.device->info, \
+                        anv_state_pool_state_address((_pool), (_state))), \
    (_state).alloc_size, \
    (_obj)->type, vk_object_to_u64_handle(_obj), 0)
 
 #define ANV_DMR_SP_FREE(_obj, _pool, _state) \
 vk_device_memory_report_emit( \
    (_obj)->device, VK_SUCCESS, /* is_alloc */ false, /* is_import */ false, \
-   anv_address_physical(anv_state_pool_state_address((_pool), (_state))), \
+   anv_address_physical((_pool)->block_pool.device->info, \
+                        anv_state_pool_state_address((_pool), (_state))), \
    (_state).alloc_size, \
    (_obj)->type, vk_object_to_u64_handle(_obj), 0)
 

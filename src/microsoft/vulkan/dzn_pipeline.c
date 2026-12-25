@@ -1507,14 +1507,15 @@ translate_stencil_test(struct dzn_graphics_pipeline *pipeline,
    else
       pipeline->zsa.stencil_test.back.compare_mask = 0;
 
+   bool depth_test = out->DepthEnable && in_zsa->depthTestEnable;
    bool back_wr_uses_ref =
       !(in->pRasterizationState->cullMode & VK_CULL_MODE_BACK_BIT) &&
       ((in_zsa->back.compareOp != VK_COMPARE_OP_ALWAYS &&
         in_zsa->back.failOp == VK_STENCIL_OP_REPLACE) ||
        (in_zsa->back.compareOp != VK_COMPARE_OP_NEVER &&
-        (!in_zsa->depthTestEnable || in_zsa->depthCompareOp != VK_COMPARE_OP_NEVER) &&
+        (!depth_test || in_zsa->depthCompareOp != VK_COMPARE_OP_NEVER) &&
         in_zsa->back.passOp == VK_STENCIL_OP_REPLACE) ||
-       (in_zsa->depthTestEnable &&
+       (depth_test &&
         in_zsa->depthCompareOp != VK_COMPARE_OP_ALWAYS &&
         in_zsa->back.depthFailOp == VK_STENCIL_OP_REPLACE));
    bool front_wr_uses_ref =
@@ -1522,9 +1523,9 @@ translate_stencil_test(struct dzn_graphics_pipeline *pipeline,
       ((in_zsa->front.compareOp != VK_COMPARE_OP_ALWAYS &&
         in_zsa->front.failOp == VK_STENCIL_OP_REPLACE) ||
        (in_zsa->front.compareOp != VK_COMPARE_OP_NEVER &&
-        (!in_zsa->depthTestEnable || in_zsa->depthCompareOp != VK_COMPARE_OP_NEVER) &&
+        (!depth_test || in_zsa->depthCompareOp != VK_COMPARE_OP_NEVER) &&
         in_zsa->front.passOp == VK_STENCIL_OP_REPLACE) ||
-       (in_zsa->depthTestEnable &&
+       (depth_test &&
         in_zsa->depthCompareOp != VK_COMPARE_OP_ALWAYS &&
         in_zsa->front.depthFailOp == VK_STENCIL_OP_REPLACE));
 
@@ -1564,7 +1565,6 @@ dzn_graphics_pipeline_translate_zsa(struct dzn_device *device,
       in->pRasterizationState;
    const VkPipelineDepthStencilStateCreateInfo *in_zsa =
       in_rast->rasterizerDiscardEnable ? NULL : in->pDepthStencilState;
-   const VkPipelineRenderingCreateInfo *ri = vk_find_struct_const(in, PIPELINE_RENDERING_CREATE_INFO);
 
    if (!in_zsa ||
        in_rast->cullMode == VK_CULL_MODE_FRONT_AND_BACK) {
@@ -1584,25 +1584,29 @@ dzn_graphics_pipeline_translate_zsa(struct dzn_device *device,
    D3D12_DEPTH_STENCIL_DESC2 desc;
    memset(&desc, 0, sizeof(desc));
 
-   bool has_no_depth = ri && ri->depthAttachmentFormat == VK_FORMAT_UNDEFINED;
-   bool has_no_stencil = ri && ri->stencilAttachmentFormat == VK_FORMAT_UNDEFINED;
+   const VkPipelineRenderingCreateInfo *ri =
+      vk_get_pipeline_rendering_create_info(in);
+   bool has_depth = ri && ri->depthAttachmentFormat != VK_FORMAT_UNDEFINED;
+   bool has_stencil = ri && ri->stencilAttachmentFormat != VK_FORMAT_UNDEFINED;
 
-   desc.DepthEnable = !has_no_depth &&
+   desc.DepthEnable = has_depth &&
       (in_zsa->depthTestEnable || in_zsa->depthBoundsTestEnable);
    if (desc.DepthEnable) {
       desc.DepthWriteMask =
-         in_zsa->depthWriteEnable ?
+         (in_zsa->depthTestEnable && in_zsa->depthWriteEnable) ?
          D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
       desc.DepthFunc =
          in_zsa->depthTestEnable ?
          dzn_translate_compare_op(in_zsa->depthCompareOp) :
          D3D12_COMPARISON_FUNC_ALWAYS;
    }
-   pipeline->zsa.depth_bounds.enable = in_zsa->depthBoundsTestEnable;
-   pipeline->zsa.depth_bounds.min = in_zsa->minDepthBounds;
-   pipeline->zsa.depth_bounds.max = in_zsa->maxDepthBounds;
-   desc.DepthBoundsTestEnable = in_zsa->depthBoundsTestEnable;
-   desc.StencilEnable = in_zsa->stencilTestEnable && !has_no_stencil;
+   desc.DepthBoundsTestEnable = has_depth && in_zsa->depthBoundsTestEnable;
+   if (desc.DepthBoundsTestEnable) {
+      pipeline->zsa.depth_bounds.enable = true;
+      pipeline->zsa.depth_bounds.min = in_zsa->minDepthBounds;
+      pipeline->zsa.depth_bounds.max = in_zsa->maxDepthBounds;
+   }
+   desc.StencilEnable = has_stencil && in_zsa->stencilTestEnable;
    if (desc.StencilEnable) {
       desc.FrontFace.StencilFailOp = translate_stencil_op(in_zsa->front.failOp);
       desc.FrontFace.StencilDepthFailOp = translate_stencil_op(in_zsa->front.depthFailOp);
@@ -1725,7 +1729,9 @@ translate_logic_op(VkLogicOp in)
 static void
 dzn_graphics_pipeline_translate_blend(struct dzn_graphics_pipeline *pipeline,
                                       D3D12_PIPELINE_STATE_STREAM_DESC *out,
-                                      const VkGraphicsPipelineCreateInfo *in)
+                                      const VkGraphicsPipelineCreateInfo *in,
+                                      const DXGI_FORMAT *rt_fmts,
+                                      uint32_t rt_count)
 {
    const VkPipelineRasterizationStateCreateInfo *in_rast =
       in->pRasterizationState;
@@ -1752,17 +1758,31 @@ dzn_graphics_pipeline_translate_blend(struct dzn_graphics_pipeline *pipeline,
           sizeof(pipeline->blend.constants));
 
    for (uint32_t i = 0; i < in_blend->attachmentCount; i++) {
-      if (i > 0 &&
-          memcmp(&in_blend->pAttachments[i - 1], &in_blend->pAttachments[i],
-                 sizeof(*in_blend->pAttachments)) != 0)
-         desc->IndependentBlendEnable = true;
+      bool is_r9g9b9e5 =
+         i < rt_count && rt_fmts[i] == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+      bool r9g9b9e5_disable_write =
+         is_r9g9b9e5 &&
+         !(in_blend->pAttachments[i].colorWriteMask &
+           (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT));
 
+      /* D3D12 requires RenderTargetWriteMask == ALL for R9G9B9E5_SHAREDEXP
+       * (for the shared exponent); emulate RGB-masked writes (0x0/0x8 per
+       * VUID-VkGraphicsPipelineCreateInfo-None-09043) via 0*src + 1*dst blend.
+       */
       desc->RenderTarget[i].BlendEnable =
-         in_blend->pAttachments[i].blendEnable;
+         r9g9b9e5_disable_write || in_blend->pAttachments[i].blendEnable;
       desc->RenderTarget[i].RenderTargetWriteMask =
+         is_r9g9b9e5 ? D3D12_COLOR_WRITE_ENABLE_ALL :
          in_blend->pAttachments[i].colorWriteMask;
 
-      if (in_blend->logicOpEnable) {
+      if (r9g9b9e5_disable_write) {
+         desc->RenderTarget[i].SrcBlend = D3D12_BLEND_ZERO;
+         desc->RenderTarget[i].DestBlend = D3D12_BLEND_ONE;
+         desc->RenderTarget[i].BlendOp = D3D12_BLEND_OP_ADD;
+         desc->RenderTarget[i].SrcBlendAlpha = D3D12_BLEND_ZERO;
+         desc->RenderTarget[i].DestBlendAlpha = D3D12_BLEND_ONE;
+         desc->RenderTarget[i].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+      } else if (in_blend->logicOpEnable) {
          desc->RenderTarget[i].LogicOpEnable = true;
          desc->RenderTarget[i].LogicOp = logicop;
       } else {
@@ -1779,6 +1799,11 @@ dzn_graphics_pipeline_translate_blend(struct dzn_graphics_pipeline *pipeline,
          desc->RenderTarget[i].BlendOpAlpha =
             translate_blend_op(in_blend->pAttachments[i].alphaBlendOp);
       }
+
+      if (i > 0 &&
+          memcmp(&desc->RenderTarget[i - 1], &desc->RenderTarget[i],
+                 sizeof(desc->RenderTarget[i])) != 0)
+         desc->IndependentBlendEnable = true;
    }
 }
 
@@ -1993,7 +2018,6 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
    dzn_graphics_pipeline_translate_rast(device, pipeline, stream_desc, pCreateInfo);
    dzn_graphics_pipeline_translate_ms(pipeline, stream_desc, pCreateInfo);
    dzn_graphics_pipeline_translate_zsa(device, pipeline, stream_desc, pCreateInfo);
-   dzn_graphics_pipeline_translate_blend(pipeline, stream_desc, pCreateInfo);
 
    unsigned view_mask = 0;
    if (pass) {
@@ -2031,15 +2055,24 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
       view_mask = ri->viewMask;
    }
 
-   if (color_count > 0) {
+   uint32_t rt_count = 0;
+   DXGI_FORMAT rt_fmts[MAX_RTS] = { 0 };
+   for (uint32_t i = 0; i < color_count; i++) {
+      rt_fmts[i] =
+         dzn_image_get_dxgi_format(pdev, color_fmts[i],
+                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                   VK_IMAGE_ASPECT_COLOR_BIT);
+      if (rt_fmts[i] != DXGI_FORMAT_UNKNOWN)
+         rt_count = i + 1;
+   }
+
+   dzn_graphics_pipeline_translate_blend(pipeline, stream_desc, pCreateInfo,
+                                         rt_fmts, rt_count);
+
+   if (rt_count > 0) {
       d3d12_gfx_pipeline_state_stream_new_desc(stream_desc, RENDER_TARGET_FORMATS, struct D3D12_RT_FORMAT_ARRAY, rts);
-      rts->NumRenderTargets = color_count;
-      for (uint32_t i = 0; i < color_count; i++) {
-         rts->RTFormats[i] =
-            dzn_image_get_dxgi_format(pdev, color_fmts[i],
-                                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                                      VK_IMAGE_ASPECT_COLOR_BIT);
-      }
+      rts->NumRenderTargets = rt_count;
+      memcpy(rts->RTFormats, rt_fmts, sizeof(rt_fmts[0]) * rt_count);
    }
 
    if (zs_fmt != VK_FORMAT_UNDEFINED) {

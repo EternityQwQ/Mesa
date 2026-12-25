@@ -69,6 +69,7 @@ color_outputs_need_ps_epilog(const struct vk_graphics_pipeline_state *state,
    if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_BLEND_ENABLES) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_WRITE_MASKS) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS) ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE) ||
        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE))
       return true;
 
@@ -806,7 +807,8 @@ radv_pipeline_needs_noop_fs(struct radv_graphics_pipeline *pipeline, const struc
 
 static struct radv_ps_epilog_key
 radv_pipeline_generate_ps_epilog_key(const struct radv_compiler_info *compiler_info,
-                                     const struct vk_graphics_pipeline_state *state)
+                                     const struct vk_graphics_pipeline_state *state,
+                                     const struct radv_graphics_state_key *key)
 {
    struct radv_ps_epilog_state ps_epilog = {0};
 
@@ -834,7 +836,7 @@ radv_pipeline_generate_ps_epilog_key(const struct radv_compiler_info *compiler_i
          if (!((ps_epilog.color_blend_enable >> i) & 0x1u))
             continue;
 
-         if (i == 0 && radv_can_enable_dual_src(&state->cb->attachments[i])) {
+         if (i == 0 && !state->cb->logic_op_enable && radv_can_enable_dual_src(&state->cb->attachments[i])) {
             ps_epilog.mrt0_is_dual_src = true;
          }
 
@@ -872,8 +874,8 @@ radv_pipeline_generate_ps_epilog_key(const struct radv_compiler_info *compiler_i
        !state->ds->stencil.test_enable);
 
    ps_epilog.lower_1bit_sample_mask_to_discard =
-      state->ms && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) &&
-      state->ms->rasterization_samples == 1;
+      (key->has_vrs_ds_export_bug || !key->vrs_may_be_enabled) && state->ms &&
+      !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) && state->ms->rasterization_samples == 1;
 
    for (uint32_t i = 0; i < MAX_RTS; i++) {
       ps_epilog.color_attachment_mappings[i] = state->cal ? state->cal->color_map[i] : i;
@@ -1027,6 +1029,8 @@ radv_generate_graphics_state_key(const struct radv_compiler_info *compiler_info,
    const bool vrs_disabled_by_sample_shading = key.ms.sample_shading_enable;
    const bool vrs_is_possible = !vrs_disabled_by_msaa_8x && !vrs_disabled_by_sample_shading;
 
+   key.has_vrs_ds_export_bug = compiler_info->ac->has_vrs_ds_export_bug;
+
    key.ps.force_vrs_enabled = vrs_is_possible && compiler_info->force_vrs_enabled && !radv_is_static_vrs_enabled(state);
 
    if (!vrs_is_possible || (!radv_is_static_vrs_enabled(state) && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_FSR) &&
@@ -1042,7 +1046,7 @@ radv_generate_graphics_state_key(const struct radv_compiler_info *compiler_info,
    if (!color_outputs_need_ps_epilog(state, lib_flags))
       key.ps.color_outputs_need_epilog = false;
 
-   key.ps.epilog = radv_pipeline_generate_ps_epilog_key(compiler_info, state);
+   key.ps.epilog = radv_pipeline_generate_ps_epilog_key(compiler_info, state, &key);
 
    /* Use the PS epilog if a FS depth/stencil/samplemask output is present and could be eliminated based on dynamic
     * state.
@@ -1296,7 +1300,7 @@ radv_graphics_pipeline_state_finish(struct radv_device *device, struct radv_grap
 
    if (gfx_state->stages) {
       for (uint32_t i = 0; i < MESA_VULKAN_SHADER_STAGES; i++)
-         radv_pipeline_stage_finish(&gfx_state->stages[i]);
+         radv_shader_stage_finish(&gfx_state->stages[i]);
 
       ralloc_free(gfx_state->stages[MESA_SHADER_GEOMETRY].gs_copy_shader);
 

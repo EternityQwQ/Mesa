@@ -42,8 +42,10 @@ class CCUColorCacheFraction(Enum):
     THREE_QUARTER = 3  # a8xx_gen2 and later
 
 quirk_names = {
+    "QCTDD04741152": "prede_jp_sync",
     "QCTDD05884411": "stencil_toggle",
     "QCTDD06363318": "movs_half",
+    "QCTDD07824087": "alias_fp_hp",
     "QCTDD08049535": "numnonposvar_alignment",
     "QCTDD08407086": "cs_lock_unlock",
     "QCTDD08517960": "fs_constlen",
@@ -56,6 +58,7 @@ quirk_names = {
     "QCTDD11147232": "alias_mova",
     "QCTDD11168486": "ep_ldc_k_sync",
     "QCTDD11183148": "alias_pred",
+    "QCTDD11454083": "indexed_draw_degenerate_prims",
     "QCTDD12766770": "r8g8_fc_alignment",
     "QCTDD13523866": "dummy_alu",
 }
@@ -137,7 +140,7 @@ class GPUInfo(Struct):
                  cs_shared_mem_size, num_sp_cores, wave_granularity, fibers_per_sp,
                  highest_bank_bit = 0, ubwc_swizzle = 0x7, macrotile_mode = 0,
                  threadsize_base = 64, max_waves = 16, compute_lb_size = 0,
-                 reg_size_vec4 = 0, gmem_size = 0):
+                 reg_size_vec4 = 0, gmem_size = 0, max_wg_waves = 0):
         self.chip          = chip.value
         self.props = Struct()
         self.props.reg_size_vec4 = reg_size_vec4
@@ -154,6 +157,7 @@ class GPUInfo(Struct):
         self.fibers_per_sp = fibers_per_sp
         self.threadsize_base = threadsize_base
         self.max_waves     = max_waves
+        self.max_wg_waves  = max_wg_waves or max_waves
         self.highest_bank_bit = highest_bank_bit
         self.ubwc_swizzle = ubwc_swizzle
         self.macrotile_mode = macrotile_mode
@@ -198,7 +202,9 @@ class A3xxGPUInfo(GPUInfo):
             # Per-SP pvtmem size the blob programs, in units of per-fiber size.
             fibers_per_sp = 512,
             threadsize_base = 8,
-            reg_size_vec4 = 96, # TODO: confirm this
+            # Measured on a306 with double-threadsize compute: the number of
+            # resident waves is 2 * floor(64 / (2 * footprint)), up to 16.
+            reg_size_vec4 = 64,
             gmem_size = gmem_size,
         )
 
@@ -259,7 +265,7 @@ class A6xxGPUInfo(GPUInfo):
                  raw_magic_regs = None, highest_bank_bit = 15,
                  ubwc_swizzle = 0x6, macrotile_mode = 1,
                  threadsize_base = 64, max_waves = 16, num_slices = 0,
-                 gmem_size = 0):
+                 gmem_size = 0, max_wg_waves = 0):
         if chip == CHIP.A6XX:
             compute_lb_size = 0
         else:
@@ -282,6 +288,7 @@ class A6xxGPUInfo(GPUInfo):
                          macrotile_mode = macrotile_mode,
                          threadsize_base    = threadsize_base,
                          max_waves    = max_waves,
+                         max_wg_waves = max_wg_waves,
                          compute_lb_size = compute_lb_size,
                          gmem_size = gmem_size)
 

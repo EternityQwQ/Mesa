@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "pan_nir.h"
 #include "panfrost/model/pan_model.h"
+#include "nir.h"
+#include "pan_nir.h"
 
 static nir_def *
 inactive_val_for_reduce_op(nir_builder *b, nir_op op, unsigned bit_size)
@@ -38,12 +39,7 @@ get_cluster_size(nir_intrinsic_instr *intr, unsigned arch_major)
 
    /* Clamp instead of crashing when we have a cluster size that's bigger than
     * the subgroup size. */
-   if (cluster_size > subgroup_size) {
-      debug_warn_once("cluster size exceeds subgroup size");
-      return subgroup_size;
-   }
-
-   return cluster_size;
+   return MIN2(cluster_size, subgroup_size);
 }
 
 static nir_def *
@@ -465,8 +461,28 @@ pan_nir_lower_subgroups(nir_shader *nir, uint32_t gpu_prod_id)
    /* This pass is assuming Bifrost and above. */
    assert(arch_major >= 6);
 
+   /* G71 keeps coarse derivatives: it has its own via DAVG, like Midgard. */
+   bool lower_coarse_derivs = gpu_prod_id >= PAN_PROD_ID(6, 1, 0);
+
+   if (lower_coarse_derivs) {
+      /* Before anything else, lower coarse derivatives to quad_broadcast, so
+       * our first round of lower_subgroup_op can do optimal quad_broadcast
+       * lowering.
+       */
+      const nir_lower_subgroups_options lower_ddx = {
+         .subgroup_size = pan_subgroup_size(arch_major),
+         .ballot_bit_size = 32,
+         .ballot_components = 1,
+         .lower_coarse_derivs = true,
+      };
+
+      NIR_PASS(progress, nir, nir_lower_subgroups, &lower_ddx);
+   }
+
    /* First pass is here to lower all the subgroup ops we have optimal lowering
-    * for. */
+    * for. This requires updated divergence analysis.
+    */
+   nir_divergence_analysis(nir);
    NIR_PASS(progress, nir, nir_shader_intrinsics_pass, lower_subgroup_op,
             nir_metadata_none, &gpu_prod_id);
 

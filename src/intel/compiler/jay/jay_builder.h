@@ -9,6 +9,7 @@
 #include "compiler/brw/brw_eu_defines.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
+#include "gen_enums.h"
 #include "jay_ir.h"
 #include "jay_opcodes.h"
 
@@ -57,8 +58,7 @@ jay_op_starts_block(enum jay_opcode op)
 {
    return op == JAY_OPCODE_PHI_DST ||
           op == JAY_OPCODE_PRELOAD ||
-          op == JAY_OPCODE_ELSE ||
-          op == JAY_OPCODE_HALT_TARGET;
+          op == JAY_OPCODE_ELSE;
 }
 
 static inline bool
@@ -66,8 +66,7 @@ jay_op_ends_block(enum jay_opcode op)
 {
    return op == JAY_OPCODE_PHI_SRC ||
           (jay_op_is_control_flow(op) &&
-           op != JAY_OPCODE_ELSE &&
-           op != JAY_OPCODE_HALT_TARGET);
+           op != JAY_OPCODE_ELSE);
 }
 
 static inline jay_cursor
@@ -478,7 +477,8 @@ _jay_CMP(jay_builder *b,
     */
    if (!jay_is_flag(dst)) {
       I->dst = dst;
-      dst = jay_alloc_def(b, dst.file == UGPR ? UFLAG : FLAG, 32, 1);
+      dst = jay_alloc_def(b, dst.file == UGPR ? UFLAG : FLAG,
+                          jay_flag_bits(b->func), 1);
    }
 
    jay_set_conditional_mod(b, I, dst, cmod);
@@ -539,41 +539,21 @@ _jay_SEND(jay_builder *b, const struct jayb_send_params p)
       type[0] = JAY_TYPE_U32 /* header type */;
    } else if (jay_type_size_bits(type[0]) == 16 &&
               !p.uniform &&
-              simd == (native_simd * 2)) {
-      /* Pack 16-bit vectors to match the hardware with the data model.
-       *
-       * XXX: This is a hack. Move to NIR for better
-       * codegen in tests like
-       * dEQP-GLES31.functional.texture.multisample.samples_4.use_texture_int_2d_array.
-       */
+              simd == native_simd) {
+      /* Pack 16-bit vectors to match the hardware with the data model. */
       assert(type[0] == type[1]);
-      jay_def srcs[8];
+      jay_def srcs[32];
       unsigned n = 0, i;
-      for (i = 0; i + 2 <= p.nr_srcs; i += 2) {
-         assert(p.srcs[i].file == p.srcs[i + 1].file);
-         assert(jay_num_values(p.srcs[i]) == jay_num_values(p.srcs[i + 1]));
-
+      for (i = 0; i < p.nr_srcs; ++i) {
          for (unsigned c = 1; c < jay_num_values(p.srcs[i]); ++c) {
             assert(jay_channel(p.srcs[i], c) == 0);
-            assert(jay_channel(p.srcs[i + 1], c) == 0);
          }
 
-         jay_def lo = jay_extract(p.srcs[i], 0),
-                 hi = jay_extract(p.srcs[i + 1], 0);
-         jay_def bfi = jay_BFI2_u32(b, 0xffff0000, hi, lo);
-
-         if (p.srcs[i].file == UGPR) {
-            uint32_t defs[16] = { jay_index(bfi) };
-            srcs[n++] =
-               jay_collect(b, UGPR, 32, defs, jay_ugpr_per_grf(b->shader));
-         } else {
-            srcs[n++] = bfi;
-         }
+         assert(n + 2 <= ARRAY_SIZE(srcs));
+         jay_def lo = jay_extract(p.srcs[i], 0);
+         srcs[n++] = lo;
+         srcs[n++] = jay_null();
       }
-      if (i < p.nr_srcs) {
-         srcs[n++] = p.srcs[i++];
-      }
-      assert(i == p.nr_srcs);
 
       src[0] = jay_collect_vectors(b, srcs, n);
       src[1] = jay_null();
@@ -617,6 +597,7 @@ _jay_SEND(jay_builder *b, const struct jayb_send_params p)
    if (devinfo->ver >= 30 &&
        jay_type_size_bits(type[0]) > 16 &&
        jay_type_size_bits(type[1]) > 16 &&
+       !(p.sfid == GEN_SFID_RENDER_CACHE && b->shader->dispatch_width > simd) &&
        (!INTEL_DEBUG(DEBUG_NO_SEND_GATHER) && !b->shader->post_ra)) {
       /* On Xe3, we could use SEND-gather if we have more than 2 sources */
       for (unsigned i = 0; i < 2 && !jay_is_null(src[i]); ++i) {
@@ -698,17 +679,16 @@ _jay_SEND(jay_builder *b, const struct jayb_send_params p)
 
    jay_builder_insert(b, I);
 
-   if (jay_type_size_bits(p.type) == 16 && !p.uniform && simd == 32) {
-      /* Unpack 16-bit vectors to match the hardware with the data model.
-       *
-       * XXX: This is a hack.
-       */
-      unsigned stride = simd / 2;
-      assert(stride % jay_ugpr_per_grf(b->shader) == 0);
-      I->dst = jay_alloc_def(b, UGPR, 32, stride * jay_num_values(I->dst));
+   /* 16-bit results are padded out in SIMD16 but packed in SIMD32.
+    *
+    * TODO: Pre-Xe2?
+    */
+   if (jay_type_size_bits(p.type) == 16 && !p.uniform && simd == 16) {
+      I->dst = jay_alloc_def(b, GPR, 16, 2 * jay_num_values(I->dst));
+
       for (unsigned i = 0; i < jay_num_values(p.dst); ++i) {
-         jay_def src = jay_extract_range(I->dst, i * stride, stride);
-         jay_MOV(b, jay_extract(p.dst, i), src)->type = JAY_TYPE_U16;
+         jay_MOV(b, jay_extract(p.dst, i), jay_extract(I->dst, i * 2))->type =
+            JAY_TYPE_U16;
       }
    }
 

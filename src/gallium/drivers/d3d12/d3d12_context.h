@@ -259,7 +259,6 @@ struct d3d12_context {
    struct d3d12_shader_selector *gfx_stages[D3D12_GFX_SHADER_STAGES];
    struct d3d12_shader_selector *compute_state;
 
-   bool has_flat_varyings;
    bool missing_dual_src_outputs;
    bool manual_depth_range;
 
@@ -271,6 +270,7 @@ struct d3d12_context {
    ID3D12PipelineState *current_gfx_pso;
    ID3D12PipelineState *current_compute_pso;
    uint16_t reverse_depth_range;
+   unsigned last_dirty_buf_counter;
 
    struct list_head active_queries;
 
@@ -385,6 +385,15 @@ d3d12_draw_vbo(struct pipe_context *pctx,
                const struct pipe_draw_indirect_info *indirect,
                const struct pipe_draw_start_count_bias *draws,
                unsigned num_draws);
+
+bool
+d3d12_prepare_compute_transform(struct d3d12_context *ctx,
+                                struct d3d12_shader_selector *cs,
+                                bool indirect);
+
+bool
+d3d12_launch_grid_internal(struct d3d12_context *ctx,
+                           const struct pipe_grid_info *info);
 
 void
 d3d12_launch_grid(struct pipe_context *pctx,

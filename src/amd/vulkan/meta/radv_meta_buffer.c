@@ -237,17 +237,12 @@ radv_fill_image(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *ima
    struct radeon_winsys_bo *bo = image->bindings[0].bo;
    const VkAddressCopyFlagsKHR copy_flags = radv_get_copy_flags_from_bo(bo);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
-   uint32_t flush_bits = 0;
 
    radv_cs_add_buffer(device->ws, cs->b, bo);
 
-   if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
-      radv_sdma_fill_memory(device, cs, va, size, value);
-   } else {
-      flush_bits = radv_fill_memory_internal(cmd_buffer, image, va, size, value, copy_flags, false);
-   }
+   assert(cmd_buffer->qf == RADV_QUEUE_GENERAL || cmd_buffer->qf == RADV_QUEUE_COMPUTE);
 
-   return flush_bits;
+   return radv_fill_memory_internal(cmd_buffer, image, va, size, value, copy_flags, false);
 }
 
 ALWAYS_INLINE static void
@@ -327,8 +322,7 @@ radv_cmd_copy_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uint64
    const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
 
    if (cmd_buffer->qf == RADV_QUEUE_TRANSFER) {
-      radv_sdma_copy_memory(device, cmd_buffer->cs, src_va, dst_va, size,
-                            cmd_buffer->vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT);
+      radv_sdma_copy_memory(device, cmd_buffer->cs, src_va, dst_va, size);
    } else {
       radv_copy_memory(cmd_buffer, src_va, dst_va, size, src_copy_flags, dst_copy_flags);
    }
@@ -449,8 +443,7 @@ radv_cmd_update_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t dst_va, uint
 
       radv_cmd_buffer_upload_data(cmd_buffer, data_size, 4, data, &src_va);
 
-      radv_sdma_copy_memory(device, cmd_buffer->cs, src_va, dst_va, data_size,
-                            cmd_buffer->vk.pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT);
+      radv_sdma_copy_memory(device, cmd_buffer->cs, src_va, dst_va, data_size);
    } else {
       radv_update_memory(cmd_buffer, dst_va, data_size, data, dst_copy_flags);
    }

@@ -520,6 +520,8 @@ struct pipe_sampler_view
    unsigned swizzle_g:3;         /**< PIPE_SWIZZLE_x for green component */
    unsigned swizzle_b:3;         /**< PIPE_SWIZZLE_x for blue component */
    unsigned swizzle_a:3;         /**< PIPE_SWIZZLE_x for alpha component */
+   unsigned chroma_siting_x:2;   /**< PIPE_CHROMA_SITING_x for subsampled YUV */
+   unsigned chroma_siting_y:2;   /**< PIPE_CHROMA_SITING_x for subsampled YUV */
    struct pipe_resource *texture; /**< texture into which this is a view  */
    struct pipe_context *context; /**< context this view belongs to */
    union {
@@ -1122,6 +1124,11 @@ enum pipe_ml_operation_type {
    PIPE_ML_OPERATION_TYPE_MINIMUM,
    PIPE_ML_OPERATION_TYPE_SOFTMAX,
    PIPE_ML_OPERATION_TYPE_MEAN,
+   PIPE_ML_OPERATION_TYPE_EXP,
+   PIPE_ML_OPERATION_TYPE_SUM,
+   PIPE_ML_OPERATION_TYPE_REDUCE_MAX,
+   PIPE_ML_OPERATION_TYPE_DIV,
+   PIPE_ML_OPERATION_TYPE_LOG,
 };
 
 enum pipe_ml_pooling_type {
@@ -1377,6 +1384,12 @@ struct pipe_ml_operation
       struct {
          unsigned axes;
       } mean;
+      struct {
+         unsigned axes;
+      } sum;
+      struct {
+         unsigned axes;
+      } reduce_max;
    };
 };
 

@@ -2468,10 +2468,16 @@ lower_bit_size_callback(const nir_instr *instr, void *data)
       case nir_intrinsic_shuffle_down:
       case nir_intrinsic_shuffle_up_intel:
       case nir_intrinsic_shuffle_down_intel:
+         if (intrin->src[0].ssa->bit_size == 8)
+            return 16;
+         return 0;
+
       case nir_intrinsic_quad_broadcast:
       case nir_intrinsic_quad_swap_horizontal:
       case nir_intrinsic_quad_swap_vertical:
       case nir_intrinsic_quad_swap_diagonal:
+         if (intrin->src[0].ssa->bit_size == 1)
+            return 32;
          if (intrin->src[0].ssa->bit_size == 8)
             return 16;
          return 0;
@@ -2637,6 +2643,21 @@ brw_nir_select_divergence_options(const struct brw_compiler *compiler,
    /* Invalidate existing divergence metadata. */
    nir_foreach_function_impl(impl, nir)
       nir_progress(true, impl, ~nir_metadata_divergence);
+}
+
+static bool
+lower_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
+{
+   /* Jay supports constant shuffle_up/down, but we still need to lower
+    * non-constant cases to general shuffles.
+    */
+   bool jay = data;
+   return !(jay && (intr->intrinsic == nir_intrinsic_shuffle_up ||
+                    intr->intrinsic == nir_intrinsic_shuffle_down) &&
+                   nir_src_is_const(intr->src[1]) &&
+                   intr->def.bit_size > 1 &&
+                   intr->def.bit_size <= 32 &&
+                   intr->def.num_components == 1);
 }
 
 /* Does some simple lowering and runs the standard suite of optimizations
@@ -2806,11 +2827,12 @@ brw_preprocess_nir(const struct brw_compiler *compiler, nir_shader *nir,
        * read_first_invocation.
        */
       .lower_read_first_invocation = jay,
+      .filter = lower_subgroup_filter,
+      .filter_data = (const void*)(uintptr_t)jay,
 
-      /* TODO: jay supports quad broadcast and should(?) do swaphorizontal */
-      .lower_quad = jay,
       .lower_quad_vote = jay,
       .lower_vote_bool_eq = jay,
+      .lower_coarse_derivs = jay,
    };
    OPT(nir_lower_subgroups, &subgroups_options);
 
@@ -3829,6 +3851,12 @@ brw_postprocess_nir_opts(brw_pass_tracker *pt)
    }
 
    OPT(brw_nir_tag_speculative_access);
+
+   /* Reassociate relatively late, but make sure we clean up after. */
+   if (jay) {
+      OPT(nir_opt_reassociate,
+          nir_reassociate_scalar_math | nir_reassociate_cse_heuristic);
+   }
 
    brw_nir_optimize(pt, true);
 

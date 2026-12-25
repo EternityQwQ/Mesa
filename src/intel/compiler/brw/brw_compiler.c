@@ -72,6 +72,7 @@ const struct nir_shader_compiler_options brw_scalar_nir_options = {
    .vectorize_tess_levels = true,
    .vertex_id_zero_based = true,
    .scalarize_ddx = true,
+   .coarse_ddx = true,
    .support_indirect_inputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
                               BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
                               BITFIELD_BIT(MESA_SHADER_FRAGMENT),
@@ -196,6 +197,7 @@ brw_compiler_create(void *mem_ctx, const struct intel_device_info *devinfo)
 
    /* jay (>=xe2) shouldn't have this; brw (<=xe1) should */
    nir_options->avoid_ternary_with_two_constants = devinfo->ver < 20;
+   nir_options->lower_extract_word = devinfo->ver >= 20;
 
    nir_options->lower_int64_options = int64_options;
    nir_options->lower_doubles_options = fp64_options;
@@ -364,7 +366,8 @@ brw_write_shader_relocs(const struct brw_isa_info *isa,
                         unsigned num_values)
 {
    for (unsigned i = 0; i < bin->num_relocs; i++) {
-      assert(bin->relocs[i].offset % 8 == 0);
+      assert(bin->relocs[i].offset %
+             (bin->relocs[i].type == INTEL_SHADER_RELOC_TYPE_U32 ? 4 : 8) == 0);
       void *dst = program + bin->relocs[i].offset;
       for (unsigned j = 0; j < num_values; j++) {
          if (bin->relocs[i].id == values[j].id) {

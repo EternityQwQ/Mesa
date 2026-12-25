@@ -143,9 +143,11 @@ a6xx_gen1_low = GPUProps(
         reg_size_vec4 = 48,
         instr_cache_size = 64,
         indirect_draw_wfm_quirk = True,
+        indirect_multi_binning_quirk = True,
         draw_auto_stale_stride_quirk = True,
         predicated_binning_quirk = True,
         depth_bounds_require_depth_test_quirk = True,
+        QCTDD04741152 = True,
         QCTDD05884411 = True,
 
         has_gmem_fast_clear = False,
@@ -165,9 +167,11 @@ a6xx_gen1 = GPUProps(
         reg_size_vec4 = 96,
         instr_cache_size = 64,
         indirect_draw_wfm_quirk = True,
+        indirect_multi_binning_quirk = True,
         draw_auto_stale_stride_quirk = True,
         predicated_binning_quirk = True,
         depth_bounds_require_depth_test_quirk = True,
+        QCTDD04741152 = True,
         QCTDD05884411 = True,
     )
 
@@ -178,11 +182,13 @@ a6xx_gen2 = GPUProps(
         has_z24uint_s8uint = True,
         broken_msaa_z24s8_ubwc_quirk = True,
         indirect_draw_wfm_quirk = True,
+        indirect_multi_binning_quirk = True,
         draw_auto_stale_stride_quirk = True,
         predicated_binning_quirk = True,
         depth_bounds_require_depth_test_quirk = True, # TODO: check if true
         has_dp2acc = False, # TODO: check if true
         has_8bpp_ubwc = False,
+        QCTDD04741152 = True,
         QCTDD05884411 = True,
     )
 
@@ -213,6 +219,7 @@ a6xx_gen3 = GPUProps(
         # Be safe and don't enable it either.
         # supports_linear_mipmap_threshold_in_blocks = True,
         round_robin_errata = True,
+        QCTDD04741152 = True,
         QCTDD05884411 = True,
     )
 
@@ -362,7 +369,8 @@ add_gpus([
     ], A6xxGPUInfo(
         CHIP.A6XX,
         [a6xx_base, a6xx_gen1, GPUProps(draw_auto_stale_stride_quirk = False,
-                                         predicated_binning_quirk = False)],
+                                         predicated_binning_quirk = False,
+                                         indirect_multi_binning_quirk = False)],
         gmem_size = 512 * 1024,
         num_ccu = 1,
         tile_align_w = 32,
@@ -712,6 +720,7 @@ add_gpus([
             is_a702 = True,
             draw_auto_stale_stride_quirk = False,
             predicated_binning_quirk = False,
+            indirect_multi_binning_quirk = False,
             )
         ],
         gmem_size = 128 * 1024,
@@ -775,6 +784,7 @@ a7xx_base = GPUProps(
         has_separate_chroma_filter = True,
         has_sample_locations = True,
         has_lpac = True,
+        has_bv = True,
         has_getfiberid = True,
         has_movs = True,
         has_dp2acc = True,
@@ -802,6 +812,7 @@ a7xx_base = GPUProps(
         has_pred_bit = True,
         has_pc_dgen_so_cntl = True,
         has_eolm_eogm = True,
+        has_generic_clear = True,
 
         round_robin_errata = True,
         max_texel_buffer_range_elements = 1 << 27,
@@ -827,6 +838,7 @@ a7xx_gen1 = GPUProps(
         max_desc_prefetches_binning_vs = 16,
         enable_tp_ubwc_flag_hint = True,
         reading_shading_rate_requires_smask_quirk = True,
+        QCTDD07824087 = True,
         QCTDD08049535 = True,
         QCTDD08407086 = True,
         QCTDD08517960 = True,
@@ -848,6 +860,9 @@ a7xx_gen2 = GPUProps(
         has_64b_image_atomics = True,
         has_implicit_fragface_fragcoord_ij_linear = True,
         has_resbase = True,
+        has_fsr_attachment_tile_mode = True,
+        has_subpass_fence = True,
+        has_mad32_bf16 = True,
 
         QCTDD08049535 = True,
         QCTDD08901551 = True,
@@ -867,7 +882,6 @@ a7xx_gen3 = GPUProps(
         gmem_vpc_attr_buf_size = 0xc000,
         ubwc_unorm_snorm_int_compatible = True,
         supports_uav_ubwc = True,
-        has_generic_clear = True,
         gs_vpc_adjacency_quirk = True,
         ubwc_all_formats_compatible = True,
         has_compliant_dp4acc = True,
@@ -885,7 +899,10 @@ a7xx_gen3 = GPUProps(
         max_draw_states = 64,
         has_64b_image_atomics = True,
         has_implicit_fragface_fragcoord_ij_linear = True,
+        has_fsr_attachment_tile_mode = True,
+        has_subpass_fence = True,
         subpass_fence_cleans_resolve = True,
+        has_mad32_bf16 = True,
 
         QCTDD08901551 = False,
         QCTDD10497382 = True,
@@ -1089,11 +1106,11 @@ add_gpus([
         GPUId(chip_id=0xffff07010000, name="FD710"), # Default no-speedbin fallback
     ], A6xxGPUInfo(
         CHIP.A7XX,
-        [a7xx_base, a7xx_gen1],
+        [a7xx_base, a7xx_gen1, GPUProps(has_bv = False)],
         gmem_size = 512 * 1024,
         num_ccu = 1,
-        tile_align_w = 64,
-        tile_align_h = 32,
+        tile_align_w = 32,
+        tile_align_h = 16,
         tile_max_w = 1024,
         tile_max_h = 1024,
         num_vsc_pipes = 32,
@@ -1109,11 +1126,11 @@ add_gpus([
         GPUId(chip_id=0xffff43020000, name="FD720"), # Default no-speedbin fallback
     ], A6xxGPUInfo(
         CHIP.A7XX,
-        [a7xx_base, a7xx_gen1],
+        [a7xx_base, a7xx_gen1, GPUProps(has_bv = False)],
         gmem_size = 1024 * 1024,
         num_ccu = 2,
-        tile_align_w = 64,
-        tile_align_h = 32,
+        tile_align_w = 32,
+        tile_align_h = 16,
         tile_max_w = 1024,
         tile_max_h = 1024,
         num_vsc_pipes = 32,
@@ -1129,10 +1146,10 @@ add_gpus([
         GPUId(chip_id=0xffff43020100, name="Adreno (TM) 722"),
     ], A6xxGPUInfo(
         CHIP.A7XX,
-        [a7xx_base, a7xx_gen1],
+        [a7xx_base, a7xx_gen1, GPUProps(has_bv = False)],
         gmem_size = 1024 * 1024,
         num_ccu = 2,
-        tile_align_w = 64,
+        tile_align_w = 32,
         tile_align_h = 16,
         tile_max_w = 1024,
         tile_max_h = 1024,
@@ -1424,6 +1441,7 @@ a8xx_base = GPUProps(
         reg_size_vec4 = 96,
         supports_double_threadsize = False,
         has_dual_wave_dispatch = True,
+        has_fs_wave_pair_mode = True,
         round_robin_errata = False,
         max_texel_buffer_range_elements = (1 << 29) - 1,
         max_storage_buffer_range_bytes = (1 << 31) - 1,
@@ -1530,6 +1548,8 @@ add_gpus([
     ], A6xxGPUInfo(
         CHIP.A8XX,
         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1, a8xx_vpc_cache_sm, GPUProps(
+            # No RT support
+            has_ray_intersection = False,
             # This is possibly also needed for a830 (and all of a8xx),
             # move to a8xx_base if confirmed needed for a830.
             has_fs_tex_prefetch = False,
@@ -1574,7 +1594,8 @@ add_gpus([
         GPUId(chip_id=0x44050100, name="Adreno (TM) 831"), # KGSL
     ], A6xxGPUInfo(
         CHIP.A8XX,
-        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1, a8xx_vpc_cache_lg],
+        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1, a8xx_vpc_cache_lg,
+         GPUProps(QCTDD11454083 = True)],
         gmem_size = 12 * 1024 * 1024,
         num_ccu = 6,
         num_slices = 3,
@@ -1609,6 +1630,8 @@ add_gpus([
         cs_shared_mem_size = 32 * 1024,
         wave_granularity = 2,
         fibers_per_sp = 64 * 2 * 32,
+        max_waves = 32,
+        max_wg_waves = 16,
         raw_magic_regs = a8xx_base_raw_magic_regs,
     ))
 
@@ -1629,6 +1652,8 @@ add_gpus([
         cs_shared_mem_size = 32 * 1024,
         wave_granularity = 2,
         fibers_per_sp = 64 * 2 * 32,
+        max_waves = 32,
+        max_wg_waves = 16,
         raw_magic_regs = a8xx_base_raw_magic_regs,
     ))
 
@@ -1650,6 +1675,8 @@ add_gpus([
         cs_shared_mem_size = 32 * 1024,
         wave_granularity = 2,
         fibers_per_sp = 64 * 2 * 32,
+        max_waves = 32,
+        max_wg_waves = 16,
         raw_magic_regs = a8xx_base_raw_magic_regs,
     ))
 
